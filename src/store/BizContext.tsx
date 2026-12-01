@@ -33,7 +33,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { BizState, ModuleKey, ModuleState, BizCollection, BizSession, BizProduct } from '../lib/bizConfig';
 import { emptyBizState, EMPTY_MODULE } from '../lib/bizSeed';
-import { loadBizStoreSnapshot, peekBizStoreRev, saveBizStore, subscribeTable, BizStoreSnapshot } from '../lib/supabase';
+import {
+  loadBizStoreSnapshot, peekBizStoreRev, saveBizStore, saveBizStoreDelta,
+  subscribeTable, BizStoreSnapshot, BizStoreDeltaResult,
+} from '../lib/supabase';
+import { computeBizDelta, countsMatch } from '../lib/bizDelta';
 import { loadBizSessions } from '../lib/bizSessions';
 import {
   loadBizProducts, saveBizProducts, deleteBizProducts, mergeRemoteProducts,
@@ -429,7 +433,32 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
         dispatch({ type: 'REPLACE', state: candidate });
       }
 
-      const result = await saveBizStore(candidate, remoteSnapshot?.rev ?? revRef.current);
+      // ── N'envoyer que ce qui a changé ────────────────────────────────────
+      // L'envoi COMPLET transportait les 6 220 ko de la ligne : 6 097 ms de
+      // moyenne, 7 312 ms au pire, pour un `statement_timeout` de 8 s (mesuré
+      // le 2026-12-02). L'écriture en base ne pèse que ~0,3 s — le coût était
+      // le transport. Un ajout de vente fait désormais ~800 octets.
+      //
+      // La BASE du delta est l'état que le serveur porte à `baseRev` : celui
+      // qu'il vient de rendre après un refus, sinon le dernier qu'il a accusé.
+      // Comme `baseRev` est vérifiée côté serveur, les lignes non envoyées sont
+      // forcément identiques des deux côtés.
+      const baseRev = remoteSnapshot?.rev ?? revRef.current;
+      const plan = computeBizDelta(remote ?? lastSavedRef.current, candidate);
+
+      let result: BizStoreDeltaResult = plan
+        ? await saveBizStoreDelta(plan.delta, baseRev)
+        : { ok: false, needFull: true };
+
+      if (result.ok && plan && !countsMatch(plan.counts, result.counts)) {
+        // Le delta est passé mais le serveur n'a pas reproduit les comptes
+        // attendus : on réécrit TOUT par-dessus, sur la révision qu'il rend.
+        // Un calcul de delta fautif se répare donc de lui-même.
+        console.warn('[biz] delta : comptes inattendus — réécriture complète');
+        result = await saveBizStore(candidate, result.rev ?? null);
+      } else if (result.needFull) {
+        result = await saveBizStore(candidate, baseRev);
+      }
 
       if (result.ok) {
         revRef.current = result.rev ?? null;

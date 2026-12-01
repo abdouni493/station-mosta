@@ -177,10 +177,104 @@ nouveau mettre les utilisateurs dehors.
   200, `app_tables_fingerprint` → `PGRST202` (bien supprimée)
 - Images : logo et facture servis en 200 depuis le nouveau projet
 
-## 8. Retour arrière
+## 8. Deuxième défaut, trouvé APRÈS correction du démarrage
 
-- SQL : `DROP FUNCTION public.app_bootstrap_slice(text[]);` — le client retombe
-  alors seul sur les lectures table par table. `app_bootstrap_phase2` est
-  toujours là. Pour revenir aussi à l'ancien sondage :
-  rejouer `supabase/optimizations/bootstrap_rpc.sql`.
-- Code : révocation normale du commit ; le repli par table est déjà intégré.
+Une fois le démarrage réparé, `pg_stat_statements` a montré la requête la plus
+lente du projet — et ce n'était pas une lecture :
+
+| Requête | Appels | Moyenne | Pire | % des 8 s |
+|---|---|---|---|---|
+| **`biz_store_save`** | 3 | **6 097 ms** | **7 312 ms** | **91 %** |
+| `app_bootstrap_slice` (le correctif) | 15 | 451 ms | 2 527 ms | 32 % |
+| lecture `biz_store` | 3 | 770 ms | 1 717 ms | 21 % |
+| lecture `biz_products` | 3 | 489 ms | 1 315 ms | 16 % |
+
+`biz_store_save` réécrivait la ligne **entière** à chaque modification. La ligne
+pèse 6 220 ko et portait `rev = 19138` : ~19 000 réécritures complètes, soit
+~119 Go d'écritures cumulées. C'est très probablement ce qui a épuisé le budget
+d'E/S évoqué au point 6.
+
+### Où partaient ces 6 secondes (décomposé, transaction annulée)
+
+| Opération | Durée |
+|---|---|
+| réécriture de la ligne, TOAST intact | 178 ms |
+| construire un jsonb de 6,2 Mo et l'écrire | **324 ms** |
+| `jsonb_set` d'une section | 682 ms |
+
+**L'écriture en base ne coûte que ~0,3 s.** Les ~6 s restantes étaient le
+TRANSPORT des 6,2 Mo depuis le navigateur et leur analyse par PostgREST. Le
+premier chiffrage (3 889 ms) était faussé : il incluait un `::text` +
+`replace()` + `::jsonb` sur 6 Mo, c'est-à-dire mon propre outil de mesure.
+
+Conséquence directe : **il ne faut PAS restructurer l'historique financier en
+tables.** Il suffit de ne plus envoyer 6,2 Mo. Le correctif est donc bien plus
+petit et bien moins risqué que l'extraction envisagée.
+
+### Le correctif — `supabase/optimizations/biz_store_delta.sql` + `src/lib/bizDelta.ts`
+
+`biz_store_save_delta(p_id, p_base_rev, p_upserts, p_deletes, p_scalars)` applique
+**mécaniquement** ce que le client a déjà décidé : lignes changées remplacées par
+`id`, `id` retirés, réglages sans `id`. Ajouter une vente envoie **~800 octets au
+lieu de 6 369 071**.
+
+- **Aucune règle de fusion dupliquée.** `bizSync.ts` prévient qu'« une seconde
+  implémentation finirait par diverger » : l'arbitrage par `_upd` et les pierres
+  tombales restent donc chez lui, seuls. Le serveur n'applique qu'un verdict.
+- **`p_base_rev` garde son rôle.** Révision périmée → refus + état rendu →
+  l'appelant fusionne et rejoue, comme avant. Puisque la révision correspond,
+  les lignes non envoyées sont forcément identiques des deux côtés : appliquer
+  le delta équivaut exactement à renvoyer tout l'état.
+- **Trois garde-fous rendent `null` (envoi complet)** : pas de base connue ; une
+  clé de module inconnue a changé (ajouter une collection sans l'inscrire ne
+  peut donc PAS la faire disparaître) ; delta qui n'économise plus la moitié.
+- **Filet anti-corruption** : la fonction rend le compte de lignes de chaque
+  collection, le client le compare au sien et **réécrit tout** au moindre écart.
+  Un calcul de delta fautif se répare donc seul au lieu de s'installer en silence.
+- `biz_store_save` (complet) reste en place : premier envoi, bases non migrées,
+  conflits et écart de comptes passent toujours par lui.
+
+### Vérifié sur la vraie ligne de 6,2 Mo (transaction annulée)
+
+| Contrôle | Résultat |
+|---|---|
+| delta appliqué | `ok = true` en **808 ms** (contre 6 097 ms) |
+| `lavage.sales` | 2 850 → **2 851** |
+| `lavage.reparations` / `cafeteria.sales` | 2 318 / 792 — **inchangés** |
+| état APRÈS delta, sonde retirée | md5 `70d741aa…` |
+| état d'origine | md5 `70d741aa…` — **identique** |
+| révision périmée | `conflict = true` (refusée, jamais appliquée) |
+| `p_base_rev` nul | refusé (`needFull`) |
+| après annulation | `rev=19138`, `bytes=6369071` — données intactes |
+
+Le test unitaire `src/lib/bizDelta.test.ts` couvre ajouts, modifications,
+suppressions, pierres tombales, réglages, vérification des comptes et les trois
+garde-fous.
+
+## 9. Ce qui reste, mesuré et non corrigé
+
+- **La LECTURE du blob reste 6,2 Mo** (1 717 ms au pire, 21 % du budget). Elle
+  est protégée par la révision — le blob n'est relu que si `rev` a changé — mais
+  comme chaque delta incrémente `rev`, un second poste ouvert retélécharge les
+  6,2 Mo à chaque modification du premier. Ce comportement **n'a pas empiré**
+  (il était identique avant), mais c'est désormais le plus gros coût restant du
+  module. Le corriger demande de sortir `lavage.reparations` (2 445 ko) et
+  `lavage.sales` (2 342 ko) du blob vers leur propre table, comme
+  `biz_products` l'a été : c'est la suite logique, et elle touche de la donnée
+  financière, donc elle mérite sa propre intervention.
+- **`lavage.products` (499 ko) double `biz_products`** (table de 888 lignes, qui
+  fait autorité). La copie dans le blob est le filet documenté par
+  `bizProducts.ts` ; la retirer allégerait de 8 % mais casserait ce repli.
+
+## 10. Retour arrière
+
+- SQL (démarrage) : `DROP FUNCTION public.app_bootstrap_slice(text[]);` — le
+  client retombe alors seul sur les lectures table par table.
+  `app_bootstrap_phase2` est toujours là. Pour revenir aussi à l'ancien
+  sondage : rejouer `supabase/optimizations/bootstrap_rpc.sql`.
+- SQL (enregistrement) :
+  `DROP FUNCTION public.biz_store_save_delta(text, bigint, jsonb, jsonb, jsonb);`
+  — `saveBizStoreDelta` reçoit alors « fonction absente », rend `needFull`, et
+  l'envoi COMPLET par `biz_store_save` reprend tel quel. Aucune donnée à
+  reconstruire.
+- Code : révocation normale du commit ; les deux replis sont déjà intégrés.

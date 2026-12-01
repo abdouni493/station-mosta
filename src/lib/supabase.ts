@@ -906,6 +906,66 @@ export async function saveBizStore(
   }
 }
 
+/** Résultat d'un enregistrement DIFFÉRENTIEL de l'état partagé. */
+export interface BizStoreDeltaResult extends BizStoreSaveResult {
+  /** Le serveur ne peut pas patcher (fonction absente, ligne absente) : envoi complet. */
+  needFull?: boolean;
+  /** Comptes par collection APRÈS application — à comparer à l'attendu. */
+  counts?: unknown;
+}
+
+/**
+ * Écrit SEULEMENT ce qui a changé dans l'état partagé.
+ *
+ * MESURÉ le 2026-12-02 : l'envoi complet coûtait 6 097 ms de moyenne et
+ * 7 312 ms au pire pour un `statement_timeout` de 8 s, parce qu'il transportait
+ * les 6 220 ko de la ligne. L'écriture en base, elle, ne pèse que ~0,3 s : le
+ * coût était le TRANSPORT et l'analyse du corps par PostgREST. Un delta
+ * d'ajout de vente fait ~800 octets.
+ *
+ * `baseRev` garde exactement son rôle : le serveur n'applique le delta que si
+ * la ligne est toujours à cette révision. Sinon il rend sa version et
+ * l'appelant fusionne puis rejoue, comme avant — les lignes non envoyées sont
+ * alors forcément identiques des deux côtés, donc appliquer le delta équivaut
+ * à renvoyer tout l'état.
+ *
+ * Tout repli renvoie `needFull` : l'appelant refait un envoi complet, jamais
+ * une écriture partielle silencieuse.
+ */
+export async function saveBizStoreDelta(
+  delta: { upserts: unknown; deletes: unknown; scalars: unknown },
+  baseRev: number | null | undefined,
+): Promise<BizStoreDeltaResult> {
+  // Sans révision connue, un delta n'a aucune base : envoi complet.
+  if (baseRev === null || baseRev === undefined) return { ok: false, needFull: true };
+  try {
+    const { data, error } = await supabase.rpc('biz_store_save_delta', {
+      p_id: BIZ_STORE_ID,
+      p_base_rev: baseRev,
+      p_upserts: delta.upserts ?? {},
+      p_deletes: delta.deletes ?? {},
+      p_scalars: delta.scalars ?? {},
+    });
+
+    if (!error && data) {
+      const res = data as any;
+      if (res.ok) return { ok: true, rev: res.rev ?? null, counts: res.counts };
+      if (res.conflict) {
+        return { ok: false, conflict: true, remote: { state: res.state ?? null, rev: res.rev ?? null } };
+      }
+      if (res.needFull) return { ok: false, needFull: true };
+      return { ok: false, error: res.error || 'Enregistrement différentiel refusé' };
+    }
+
+    // Fonction pas encore déployée → l'appelant reprend l'envoi complet.
+    const absent = !!error && /does not exist|schema cache|not find the function/i.test(error.message);
+    if (absent) return { ok: false, needFull: true };
+    return { ok: false, error: error?.message || 'Enregistrement différentiel impossible' };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || 'Réseau indisponible' };
+  }
+}
+
 // ─── Generic DB helpers (real Supabase queries) ─────────────────────────────────
 //
 // ⚠ Ces quatre fonctions LÈVENT sur erreur — elles ne doivent JAMAIS l'avaler.
