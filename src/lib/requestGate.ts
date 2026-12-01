@@ -45,7 +45,23 @@ export class RequestGate {
     }
   }
 }
+/** Bulk/background reads: table pages, the phase-2 slices, polling. */
 export const backendReads = new RequestGate();
+
+/**
+ * Startup-critical reads — the signed-in user's role and the phase-1 bundle —
+ * get their OWN budget and their OWN circuit.
+ *
+ * With a single shared gate, two failures ANYWHERE cooled down EVERYTHING for
+ * 30 s. So a background phase-2 read that hit the 8 s `statement_timeout` made
+ * the very next login report «Backend cooling down; retry in 30 seconds» for
+ * `app_bootstrap_phase1` — a 31 ko request measured at 274 ms, which had
+ * nothing to do with the timeout. Separating the circuits is what stops a
+ * slow background read from locking people out, and the protection itself is
+ * unchanged: if the backend really is down, phase 1 fails on its own and trips
+ * its own circuit.
+ */
+export const criticalReads = new RequestGate(2);
 /** Only a missing RPC/signature permits table fallback; timeouts do not. */
 export const missingRpc = (e: { code?: string }) => e.code === 'PGRST202' || e.code === '42883';
 /** Invalidates async completions on session replacement/logout/unmount. */

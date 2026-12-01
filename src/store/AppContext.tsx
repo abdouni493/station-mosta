@@ -1964,30 +1964,119 @@ function rowsWhere(rows: any[] | null | undefined, field: string, key: unknown):
  *  décalages par pompiste). Previously accountings were only loaded on realtime
  *  events, so a freshly-loaded Fiche Journalière could miss this data. */
 /**
- * Démarrage en UNE requête (voir `supabase/optimizations/bootstrap_rpc.sql`).
+ * Démarrage groupé (voir `supabase/optimizations/bootstrap_slices.sql`).
  *
- * `app_bootstrap_phase1/2` renvoient d'un seul coup toutes les tables brutes
- * d'une phase, au lieu de ~16 puis ~32 allers-retours REST — c'est le gros
- * gain sur réseau lent. Les lignes sont IDENTIQUES à un `select *` (colonnes
+ * `app_bootstrap_phase1` renvoie d'un seul coup les 16 petites tables de
+ * référence (31 ko, mesuré à 274 ms) : elle reste UNE requête, c'est le gros
+ * gain sur réseau lent et elle n'a jamais posé de problème.
+ *
+ * La phase 2, elle, passe en TRANCHES — voir `PHASE2_SLICES` ci-dessous pour
+ * la raison chiffrée. Les lignes restent IDENTIQUES à un `select *` (colonnes
  * snake_case) : le mapping d'hydratation ne change pas d'une ligne. Si la
  * fonction manque (code de signature absent), on renvoie `null` et
  * l'appelant retombe sur les lectures table par table — rien ne casse.
  */
 async function fetchBootstrapBundle(phase: 1 | 2): Promise<Record<string, any> | null> {
-  const fn = phase === 1 ? 'app_bootstrap_phase1' : 'app_bootstrap_phase2';
-  const { data, error } = await supabase.rpc(fn);
+  if (phase === 2) return fetchPhase2Slices();
+  const { data, error } = await supabase.rpc('app_bootstrap_phase1');
   if (error) {
     if (missingRpc(error)) return null;
-    throw new Error(`${fn}: ${error.message}`);
+    throw new Error(`app_bootstrap_phase1: ${error.message}`);
   }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${fn}: invalid bundle`);
-  const expected = phase === 1 ? PHASE1_KEYS : PHASE2_KEYS;
-  for (const key of expected) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('app_bootstrap_phase1: invalid bundle');
+  for (const key of PHASE1_KEYS) {
     if (key === 'station_settings' ? !(key in data) : !Array.isArray(data[key]))
-      throw new Error(`${fn}: incompatible bundle (${key})`);
+      throw new Error(`app_bootstrap_phase1: incompatible bundle (${key})`);
   }
   return data;
+}
 
+/**
+ * Phase 2 en TRANCHES, et plus en une seule requête géante.
+ *
+ * MESURÉ le 2026-12-02 sur la base réelle : `app_bootstrap_phase2()` renvoyait
+ * **5 646 ko en UNE instruction, en 7,06 s**, alors que le rôle `authenticated`
+ * est plafonné par Supabase à `statement_timeout = 8s`, sur une instance
+ * « nano » (shared_buffers 224 Mo, work_mem 2,1 Mo).
+ *
+ * Il restait **0,94 s de marge**. Une connexion simultanée, une écriture, un
+ * checkpoint ou un cache froid suffisait à dépasser les 8 s : Postgres annulait
+ * la requête — `57014 canceling statement due to statement timeout`, 52 fois en
+ * 33 minutes dans le journal fourni. Le disjoncteur de lecture se déclenchait
+ * alors et bloquait AUSSI la phase 1 : « Backend cooling down » s'affichait sur
+ * `app_bootstrap_phase1`, qui n'a jamais été la requête lente. Le démarrage
+ * mourait sur une lecture d'ARRIÈRE-PLAN.
+ *
+ * Les tranches demandent les MÊMES 33 tables, avec le MÊME tri et les MÊMES
+ * plafonds, en 5 instructions de 1,4 Mo au plus — mesurées à 142–192 ms
+ * chacune. Leur union a été vérifiée clé par clé contre
+ * `app_bootstrap_phase2()` : **33/33 clés identiques, 5 646 ko = 5 646 ko**.
+ * Aucun solde, aucun total, aucun calcul ne change ; seul le découpage du
+ * transport change.
+ *
+ * Les tailles en commentaire sont les tailles mesurées, pour que le prochain
+ * qui déplace une table ici voie tout de suite ce qu'il déséquilibre.
+ */
+const PHASE2_HEAVY_SLICES: readonly (readonly string[])[] = [
+  ['brigade_accounting'],                                      // ~1 399 ko
+  ['brigade_accounting_justifications'],                       // ~1 381 ko
+  ['treasury_transactions', 'tpe_transactions'],               // ~1 342 ko
+  ['brigades', 'brigade_pompiste_assignments', 'bank_accounts',
+    'brigade_decalage_alerts', 'pompiste_decalage_history'],   //   ~841 ko
+];
+
+/**
+ * Les quatre grosses tranches ci-dessus, puis TOUT le reste de `PHASE2_KEYS`
+ * (~683 ko mesurés) dans une dernière tranche **calculée**.
+ *
+ * Calculée, et pas recopiée : ajouter une table à la phase 2 la fait entrer
+ * d'office dans la dernière tranche. Impossible d'en ajouter une et de la voir
+ * disparaître silencieusement du démarrage parce qu'on a oublié de l'écrire
+ * ici — le bug exact que ce découpage ne doit pas introduire.
+ */
+const PHASE2_SLICES: readonly (readonly string[])[] = (() => {
+  const grouped = new Set(PHASE2_HEAVY_SLICES.flat());
+  const rest = PHASE2_KEYS.filter(k => !grouped.has(k));
+  return rest.length ? [...PHASE2_HEAVY_SLICES, rest] : PHASE2_HEAVY_SLICES;
+})();
+
+/**
+ * Les tranches partent ensemble ; le budget de lecture partagé en limite déjà
+ * la concurrence, donc rien ne submerge l'instance.
+ *
+ * Une tranche qui échoue ne verse AUCUNE clé : `q()` relit alors ces tables
+ * une par une, avec leur propre statut à l'écran. Une tranche en échec ne se
+ * fait donc jamais passer pour une liste vide réussie — c'est exactement la
+ * garantie que le correctif précédent avait posée, et elle est conservée.
+ *
+ * Si la fonction est absente de TOUTES les tranches (base antérieure à cette
+ * migration), on renvoie `null` et le chemin table par table d'origine reprend
+ * tel quel.
+ */
+async function fetchPhase2Slices(): Promise<Record<string, any> | null> {
+  const settled = await Promise.allSettled(
+    PHASE2_SLICES.map(tbls => supabase.rpc('app_bootstrap_slice', { tbls: [...tbls] })),
+  );
+
+  const bundle: Record<string, any> = {};
+  let missing = 0;
+  let served = 0;
+
+  settled.forEach((outcome, i) => {
+    if (outcome.status !== 'fulfilled') return;            // réseau/annulation → repli par table
+    const { data, error } = outcome.value as { data: any; error: any };
+    if (error) {
+      if (missingRpc(error)) missing++;
+      return;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    for (const key of PHASE2_SLICES[i]) {
+      if (Array.isArray(data[key])) { bundle[key] = data[key]; served++; }
+    }
+  });
+
+  if (missing === PHASE2_SLICES.length) return null;        // RPC absente partout
+  return served > 0 ? bundle : null;
 }
 
 /** Jointure PURE comptabilités de brigade + leurs justifications. Partagée par
@@ -3633,25 +3722,19 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         // de ~32 allers-retours. Absente/en échec → `q` retombe sur `safeQ`,
         // table par table, avec le statut par ressource intact.
         const b2 = await fetchBootstrapBundle(2);
-        if (b2 && !cancelled) {
-          const at = Date.now();
-          const readyNames = [
-            'Brigades', 'Brigade Assignments', 'Bank Accounts', 'Treasury',
-            'Décalage History', 'TPE Transactions', 'Brigade Décalage Alerts', 'Brigade Accountings',
-            'Fuel Sales', 'Shop Sales', 'Delivery Notes', 'Purchases', 'Expenses', 'Inventories', 'Daily Reports',
-            'Worker Acomptes', 'Worker Absences', 'Payment Records', 'DN Payments', 'DN Photos',
-            'Purchase Items', 'Purchase Payments', 'Shop Sale Items', 'Supplier Appointments', 'Supplier Debt Payments',
-            'Client Appointments', 'Client Transactions', 'Delivery Note Items',
-            'Fuel Invoices', 'Fuel Invoice BLs', 'Fuel Receipts', 'Fuel Receipt Invoices',
-          ];
-          const statusPayload: Record<string, { state: 'ready'; at: number }> = {};
-          for (const n of readyNames) statusPayload[n] = { state: 'ready', at };
-          dispatch({ type: 'SET_HYDRATION_STATUS', payload: statusPayload });
-        }
-        // Lit depuis le bundle s'il est présent, sinon la lecture d'origine (qui
-        // marque elle-même son statut). `fn` n'est appelée QUE sans bundle.
-        const q = <T,>(name: string, key: string, fn: () => Promise<T>): Promise<T> =>
-          b2 ? Promise.resolve((b2[key] ?? []) as unknown as T) : safeQ(name, fn);
+        // Sert depuis le bundle quand la CLÉ y est, sinon fait la lecture
+        // d'origine. Le test porte sur la clé, PAS sur le bundle : une tranche
+        // en échec omet ses clés, et ces tables-là doivent être relues table
+        // par table — jamais servies comme une liste vide « réussie ». Le
+        // statut est posé ici pour les clés réellement servies, au lieu de
+        // marquer les 32 ressources prêtes d'un bloc dès que le bundle existe.
+        const q = <T,>(name: string, key: string, fn: () => Promise<T>): Promise<T> => {
+          if (b2 && Array.isArray(b2[key])) {
+            if (!cancelled) dispatch({ type: 'SET_HYDRATION_STATUS', payload: { [name]: { state: 'ready', at: Date.now() } } });
+            return Promise.resolve(b2[key] as unknown as T);
+          }
+          return safeQ(name, fn);
+        };
 
         // L'historique des brigades et la trésorerie arrivent en premier : ce
         // sont eux que le tableau de bord et les caisses affichent d'abord.
@@ -3713,8 +3796,17 @@ export const AppProvider = ({ children }: AppProviderProps) => {
           // (espèces reçues, TPE/Tags, décalages par pompiste) and the dashboards.
           // Depuis le bundle : jointure locale des deux tables brutes (même
           // résultat que `loadBrigadeAccountingsWithJustifications`).
-          b2
-            ? Promise.resolve(mergeBrigadeAccountings(b2.brigade_accounting ?? [], b2.brigade_accounting_justifications ?? []))
+          // Les DEUX tables doivent être présentes. Les comptabilités et leurs
+          // justifications voyagent dans deux tranches distinctes : avec une
+          // seule des deux, la jointure rendrait des comptabilités SANS leurs
+          // justifications — un résultat qui ressemble à une lecture réussie
+          // alors qu'il manque les espèces reçues, TPE/Tags et décalages. Dans
+          // ce cas on repasse par le chargeur atomique, qui lit les deux.
+          (b2 && Array.isArray(b2.brigade_accounting) && Array.isArray(b2.brigade_accounting_justifications))
+            ? (() => {
+              if (!cancelled) dispatch({ type: 'SET_HYDRATION_STATUS', payload: { 'Brigade Accountings': { state: 'ready', at: Date.now() } } });
+              return Promise.resolve(mergeBrigadeAccountings(b2.brigade_accounting, b2.brigade_accounting_justifications));
+            })()
             : safeQ('Brigade Accountings', loadBrigadeAccountingsWithJustifications),
           // Large tables — capped at 500 most-recent rows
           q('Fuel Sales', 'fuel_sales', async () => {

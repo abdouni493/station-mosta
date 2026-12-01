@@ -1,4 +1,4 @@
-import { backendReads } from './requestGate';
+import { backendReads, criticalReads } from './requestGate';
 /**
  * ─── SUPABASE CLIENT (live backend) ────────────────────────────────────────────
  * Real Supabase connection for the StationPro app. It keeps the EXACT same public
@@ -7,7 +7,7 @@ import { backendReads } from './requestGate';
  * button in the app talks to the live database and Storage buckets without any
  * other file needing changes.
  *
- * Project: boevubahaxsoqbvazgtt   (see supabase/setup.sql for the schema)
+ * Project: nanietcbzzhitcounxpo   (see supabase/setup.sql for the schema)
  * ──────────────────────────────────────────────────────────────────────────────
  */
 import { createClient } from '@supabase/supabase-js';
@@ -18,10 +18,10 @@ import { perfEnabled, recordQuery } from './perf';
 // project this app is wired to. The anon key is public by design (RLS protects data).
 const SUPABASE_URL =
   (import.meta as any).env?.VITE_SUPABASE_URL ||
-  'https://boevubahaxsoqbvazgtt.supabase.co';
+  'https://nanietcbzzhitcounxpo.supabase.co';
 const SUPABASE_ANON_KEY =
   (import.meta as any).env?.VITE_SUPABASE_ANON_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJvZXZ1YmFoYXhzb3FidmF6Z3R0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU2NjIxNjQsImV4cCI6MjExMTIzODE2NH0.pwruDXgHZH6GDUkt2Rwg9PcfWvUfbKXazKKxxugxW7U';
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5hbmlldGNienpoaXRjb3VueHBvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYxNDIyMzIsImV4cCI6MjExMTcxODIzMn0.wj-EG5ESn3u80l9UgcCIS2vieEpEWvSpS5aNmwaxx8E';
 
 export const AUTH_STORAGE_KEY = 'stationpro.auth';
 
@@ -138,6 +138,22 @@ const UPLOAD_TIMEOUT_MS = 60_000;
  */
 const BULK_STATE_TIMEOUT_MS = 45_000;
 
+/**
+ * RPC qui ne LISENT que : même budget, même déduplication et même rejouabilité
+ * que les `GET`. `app_bootstrap_slice` est la lecture de démarrage de la phase
+ * 2 (voir `PHASE2_SLICES` dans AppContext) ; sans elle ici, un POST de lecture
+ * serait traité comme une écriture « unsafe » — non déduplicable, non
+ * rejouable, et avec le délai d'écriture de 25 s au lieu de celui de lecture.
+ */
+const READ_RPC = /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_bootstrap_slice|app_tables_fingerprint)$/;
+
+/**
+ * Les lectures dont le premier affichage ne peut PAS se passer. Elles ont leur
+ * propre disjoncteur (voir `criticalReads`), pour qu'une lecture de fond lente
+ * ne puisse plus bloquer la connexion.
+ */
+const CRITICAL_READ_RPC = /\/rpc\/(get_my_role|app_bootstrap_phase1)$/;
+
 const isStorageRequest = (url: string) => url.includes('/storage/v1/');
 /** L'écriture (RPC) et la lecture de la grosse ligne JSON partagée. */
 const isBulkStateRequest = (url: string) =>
@@ -180,7 +196,7 @@ async function fetchWithRetry(
   const method = (init?.method ?? 'GET').toUpperCase();
   const callerSignal = init?.signal ?? undefined;
   const url = urlOf(input);
-  const isRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_tables_fingerprint)$/.test(url.split('?')[0]);
+  const isRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || READ_RPC.test(url.split('?')[0]);
   // Rejouer une requête n'est sûr que si la rejouer ne change rien de plus :
   // lectures, PATCH / DELETE de PostgREST (on réécrit les mêmes valeurs, on
   // supprime la même ligne), upserts, et les insertions — dont un doublon au
@@ -299,11 +315,15 @@ export async function resilientFetch(input: RequestInfo | URL, init?: RequestIni
 
   if (!isRefreshTokenRequest(url)) {
     const method = (init?.method || 'GET').toUpperCase();
-    const readRpc = /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_tables_fingerprint)$/.test(url.split('?')[0]);
+    const path = url.split('?')[0];
+    const readRpc = READ_RPC.test(path);
     if (url.includes('/rest/v1/') && (method === 'GET' || method === 'HEAD' || readRpc)) {
       const headers = [...new Headers(init?.headers).entries()].sort();
       const key = JSON.stringify([method, url, headers, init?.body]);
-      const response = await backendReads.run(key, async () => {
+      // Deux budgets séparés : le démarrage ne partage plus son disjoncteur
+      // avec les lectures de fond.
+      const gate = CRITICAL_READ_RPC.test(path) ? criticalReads : backendReads;
+      const response = await gate.run(key, async () => {
         if (init?.signal?.aborted) throw init.signal.reason;
         const r = await fetchWithRetry(input, init, 0);
         if (r.status === 429 || r.status >= 500) throw new Error(`Backend unavailable (HTTP ${r.status})`);

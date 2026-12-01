@@ -1,6 +1,6 @@
 -- =====================================================================================
 --  StationPro — Supabase full setup
---  Project: boevubahaxsoqbvazgtt
+--  Project: nanietcbzzhitcounxpo
 --
 --  HOW TO RUN
 --  1. Open your project → SQL Editor → New query.
