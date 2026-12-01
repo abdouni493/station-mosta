@@ -135,4 +135,20 @@ assert.equal(computeBizDelta(undefined, state()), null);
   assert.equal(countsMatch(expected, 'nope'), false);
 }
 
-console.log('PASS biz delta: additions, edits, deletions, tombstones, scalars, count verification and the three full-save guards');
+// 14. Un simple changement d'ORDRE ne produit AUCUN delta.
+//     C'est la propriété qui rend l'envoi de démarrage vide : `mergeModuleState`
+//     retrie les collections, donc la comparaison textuelle de BizContext
+//     échouait et renvoyait les 6,2 Mo complets à chaque ouverture. Le delta
+//     compare par `id`, pas par position.
+{
+  const before = state({ sales: [A, B] });
+  const after = state({ sales: [B, A] });        // mêmes objets, ordre inversé
+  const plan = computeBizDelta(before, after)!;
+  assert.ok(plan, 'un simple retri doit rester patchable');
+  assert.equal(plan.rows, 0);
+  assert.deepEqual(plan.delta.upserts, {});
+  assert.deepEqual(plan.delta.deletes, {});
+  assert.deepEqual(plan.delta.scalars, {});
+}
+
+console.log('PASS biz delta: additions, edits, deletions, tombstones, scalars, reordering, count verification and the three full-save guards');

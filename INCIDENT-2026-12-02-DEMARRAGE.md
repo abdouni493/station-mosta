@@ -248,8 +248,35 @@ lieu de 6 369 071**.
 | après annulation | `rev=19138`, `bytes=6369071` — données intactes |
 
 Le test unitaire `src/lib/bizDelta.test.ts` couvre ajouts, modifications,
-suppressions, pierres tombales, réglages, vérification des comptes et les trois
-garde-fous.
+suppressions, pierres tombales, réglages, retri, vérification des comptes et les
+trois garde-fous.
+
+### Troisième défaut : le delta ne partait jamais — 6,2 Mo à CHAQUE ouverture
+
+Le correctif ci-dessus livré, la vérification en production a montré que la
+fonction différentielle n'était **jamais appelée** : `biz_store_save_delta`,
+0 appel ; `biz_store_save` (complet), 4 appels à 5 802 ms de moyenne.
+
+La base du delta était `lastSavedRef`, qui n'est posée au chargement que si
+`JSON.stringify(merged) === JSON.stringify(remote)`. Or cette comparaison est
+TEXTUELLE, et `mergeModuleState` retrie les collections et complète les clés
+manquantes : le texte diffère donc presque toujours, même quand rien n'a changé.
+La base valait `null`, et le `scheduleSave(0)` de fin d'hydratation repartait en
+envoi COMPLET — **6,2 Mo écrits à chaque ouverture de l'application**, sans
+aucun travail hors ligne à rattraper.
+
+Le delta, lui, compare ligne par ligne **par `id`** : un changement d'ordre ne
+produit aucune différence. Il suffisait donc de lui donner la bonne base.
+
+`serverStateRef` porte désormais l'état que le serveur tient à `revRef`, posé à
+trois endroits : à l'hydratation, dans `pull()` et après chaque envoi réussi.
+C'est une référence À PART de `lastSavedRef` volontairement : ce dernier répond
+aussi à « reste-t-il du travail à envoyer ? », et le détourner aurait marqué
+chaque ouverture comme « non enregistrée », donc déclenché un envoi inutile qui
+incrémente `rev` et force les autres postes à retélécharger 6,2 Mo.
+
+Une base périmée ne peut rien corrompre : `baseRev` est vérifiée côté serveur,
+qui refuse et rend son état — on fusionne et on rejoue, comme avant.
 
 ## 9. Ce qui reste, mesuré et non corrigé
 

@@ -392,6 +392,27 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
    * tout le mécanisme « y a-t-il quelque chose à enregistrer ? ».
    */
   const lastSavedRef = useRef<BizState | null>(null);
+  /**
+   * État que le SERVEUR porte à `revRef` — la base des envois différentiels.
+   *
+   * Pourquoi une référence à part, et pas `lastSavedRef` : ce dernier sert aussi
+   * à répondre « reste-t-il du travail à envoyer ? ». Il n'est posé au
+   * chargement que si `JSON.stringify(merged) === JSON.stringify(remote)`, et
+   * cette comparaison TEXTUELLE échoue presque toujours — `mergeModuleState`
+   * retrie les collections et complète les clés manquantes, donc le texte
+   * diffère même quand rien n'a changé. Sans cette référence, la base du delta
+   * était donc `null` à chaque ouverture : l'envoi de démarrage repartait en
+   * COMPLET, soit 6,2 Mo écrits à chaque fois que l'application s'ouvre (mesuré
+   * en production : `biz_store_save`, 5 802 ms de moyenne).
+   *
+   * Le delta, lui, compare ligne par ligne PAR `id` : un simple changement
+   * d'ordre ne produit aucune différence. Prendre l'état du serveur comme base
+   * rend donc l'envoi de démarrage vide ou minuscule.
+   *
+   * Une base périmée ne peut rien corrompre : `baseRev` est vérifiée côté
+   * serveur, qui refuse et rend son état — on fusionne et on rejoue.
+   */
+  const serverStateRef = useRef<BizState | null>(null);
   /** Révision de la ligne partagée, pour que le serveur refuse une écriture périmée. */
   const revRef = useRef<number | null>(null);
   const hydratedRef = useRef(false);
@@ -444,7 +465,8 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
       // Comme `baseRev` est vérifiée côté serveur, les lignes non envoyées sont
       // forcément identiques des deux côtés.
       const baseRev = remoteSnapshot?.rev ?? revRef.current;
-      const plan = computeBizDelta(remote ?? lastSavedRef.current, candidate);
+      if (remote) serverStateRef.current = remote;
+      const plan = computeBizDelta(serverStateRef.current, candidate);
 
       let result: BizStoreDeltaResult = plan
         ? await saveBizStoreDelta(plan.delta, baseRev)
@@ -463,6 +485,8 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
       if (result.ok) {
         revRef.current = result.rev ?? null;
         lastSavedRef.current = candidate;
+        // Le serveur porte maintenant exactement ce qu'on vient d'envoyer.
+        serverStateRef.current = candidate;
         return { ok: true };
       }
       if (result.conflict) {
@@ -759,6 +783,8 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
     if (!snapshot) return;
     const remote = snapshot.state ? migrate(snapshot.state) : null;
     revRef.current = snapshot.rev;
+    // Base des envois différentiels : ce que le serveur porte à CETTE révision.
+    if (remote) serverStateRef.current = remote;
     if (!remote) return;
 
     const wasClean = stateRef.current === lastSavedRef.current;
@@ -781,6 +807,9 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
       if (cancelled) return;
       revRef.current = snapshot?.rev ?? null;
       const remote = snapshot?.state ? migrate(snapshot.state) : null;
+      // Base des envois différentiels, posée AVANT tout envoi : sans elle,
+      // l'envoi de démarrage repartait en complet (6,2 Mo) à chaque ouverture.
+      serverStateRef.current = remote;
 
       let merged = remote ? mergeBizState(stateRef.current, remote) : stateRef.current;
       // Le catalogue de la base s'applique PAR-DESSUS : depuis que les produits
