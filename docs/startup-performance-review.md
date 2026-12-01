@@ -1,0 +1,53 @@
+# Startup incident review and operator plan
+
+## Evidence and limits
+
+Inspected branch `work`, clean starting tree, HEAD `20bad9a9349a0ac73dd4a72bcf4fe98da1fc2224` (repoints Supabase to `boevubahaxsoqbvazgtt`). React/Vite SPA, Express for local development, Vercel SPA rewrite plus WhatsApp serverless API. No push or deployment performed.
+
+The user supplied a summary of 100 Postgres records for December 1, 16:14–16:47 UTC: 52 statement cancellations (57014), 18 connection losses (08006), 10 administrator terminations (57P01), three startup errors (57P03). The raw export was not available in this workspace. These counts do not identify query text and leave 17 records in other categories. The reported unhealthy Database/PostgREST/Storage and 46.6% success rate on nano compute strongly support service instability as the immediate incident, with high confidence conditional on the supplied evidence. Capacity pressure, locks, costly SQL, or provider operations as the underlying trigger remain hypotheses. An administrator termination does not establish who initiated it.
+
+Both production and Supabase HTTPS requests were denied by this environment's outbound proxy (CONNECT 403). This is a local access restriction, not evidence that production returned 403 or remains unhealthy. Deployed revision, live function definitions, actual table sizes, lock state, and query statistics could not be verified. The November performance document describes an earlier measurement; it is not proof of the migrated project's current size, policies or installed functions. “No migrations” is not evidence of missing manually installed functions.
+
+## Startup trace and confirmed client amplification
+
+- `useAuth` restores the Supabase session, with persisted-session fallback. Previously it also trusted a locally cached role and started at `admin`; initial restoration and SIGNED_IN could both start role resolution. The login helper also requests `get_my_role`.
+- The hook previously tried worker/profile reads after any role error. Late completions had no session generation guard. It now defaults to `pompiste`, requires fresh role validation, validates role values, and suppresses obsolete completions after session replacement, logout, manual login and unmount. Compatibility reads stop on errors and only follow a missing RPC or a genuinely unassigned/unconfirmed role. RLS remains authoritative; the fallback does not confer admin privileges.
+- AppProvider separately observes auth to hydrate only signed-in users. Its late getSession result now cannot overwrite a newer auth event. Anonymous startup still loads cosmetic station settings.
+- Phase 1 attempts a 16-table bundle, applies existing mappings, then phase 2 loads transactional tables and joins. Full ledger reads are necessary for existing balance calculations. These have not been truncated or changed.
+- Previously any bundle failure launched parallel table reads (~16 then ~32); reads also retried individually. The separate startup connectivity query added traffic. It is removed. Bundles now validate required keys and row-array shapes; only PGRST202/42883 permits fallback. Timeout, permission and incompatible-payload errors remain explicit.
+- All PostgREST GET/HEAD reads and known read RPCs now share a three-request transport budget, private in-memory deduplication keyed by request/auth headers/body, no automatic read replay, and a 30-second circuit after two failures. One half-open probe is allowed. This covers bootstrap, fallback pagination, role RPCs, feedback, connectivity probes and polling. Writes and auth refresh retain their separate existing semantics. This is per browser context, not a cross-tab or cross-device quota.
+- Read RPCs use the existing eight-second read deadline instead of the 25-second write deadline. Response bodies are consumed within that deadline. The shell is released after five seconds with slow/pending status; this does not mark data loaded.
+- Failed phase-two/enriched reads no longer substitute empty successful child lists. Existing data is retained when a complete join cannot be built. Hydration summary distinguishes pending, partial, failed and ready; existing error UI offers an in-place retry with a 30-second click limit, without resetting the circuit through page reload. Feedback now distinguishes transport errors from a missing table and shows an error with retry.
+- Realtime retains its 600 ms debounce and per-table coalescing. Offline polling formerly called `app_tables_fingerprint`: its checked-in SQL serializes EVERY visible row, sorts row text, string-aggregates and hashes each table. A small response does not make that computation cheap. This cost is confirmed by source, not confirmed as the timed-out production SQL.
+- The client no longer calls that fingerprint. Visible-tab polling instead rotates complete enriched entities, one per minute, skips hydration, and shares the read circuit. Inserts, updates and deletes are reconciled through full reads, including children. Nine entities mean roughly nine minutes for a complete healthy offline cycle, longer during failures/hidden tabs. Realtime remains the fast path. Failed/stale reads never establish a fingerprint checkpoint. No database trigger, hash replacement, privilege or RLS change is needed.
+
+## SQL review and remediation decision
+
+`supabase/diagnostics/startup_performance.sql` is **diagnostic only** and was **not executed**. An authorized project owner should open the correct project in **Supabase Dashboard → SQL Editor → New query**, paste the file and run each SELECT separately once the service is healthy. Keep output private: function definitions, policy expressions and operational metadata may be sensitive. Do not share passwords, connection strings, tokens, business data or service-role keys.
+
+The file inspects exact RPC overloads, return/security settings, definitions and ACLs; catalog size/row estimates; indexes and policies; restart/connection/blocking evidence; readable timeout and memory settings; extension presence. The query-statistics section is deliberately commented until its extension namespace/version and permissions are known. It does not install extensions, reset statistics, execute the bootstrap/hash functions, or scan business data.
+
+**No remediation DDL is proposed at present.** There is no live evidence supporting a specific index, policy change or RPC replacement. Consequently there is no speculative remediation SQL file or rollback to apply. SQL cannot repair a provider outage. The application changes remove the known hash workload without dropping or replacing a live function that older deployments might still use.
+
+If diagnostics prove bootstrap functions missing/incompatible, review `supabase/optimizations/bootstrap_rpc.sql` as source material, not an instruction to blindly run the whole file: it also creates the expensive fingerprint and broad execute grants. Compare the phase-only definitions against actual tables/columns, existing function dependencies, grants and RLS. Test with representative authenticated users in staging. A subsequent reviewed migration should preserve SECURITY INVOKER, existing grants/RLS, and save exact prior definitions/ACLs as rollback. Do not replace functions or add indexes merely because a timeout occurred. Investigate query IDs/plans and blockers first; avoid EXPLAIN ANALYZE against expensive production functions during instability.
+
+## Project-owner actions
+
+1. Check current Database/PostgREST/Storage health and the Supabase status page. In project metrics inspect CPU, memory, disk/IO, connections/pool saturation and restart history around the reported UTC interval. Check project activity for deliberate restart/pause/maintenance events.
+2. If services remain unhealthy or restart repeatedly, open Supabase support with project reference, UTC interval, sanitized error counts/log IDs, dashboard health and request success rate. Ask for restart/OOM/resource-limit and pool/service logs; do not infer OOM from nano compute alone. Avoid repeated restart or SQL retry loops.
+3. Assess compute capacity and connection limits with the owner using actual metrics; adjust hosted compute through the dashboard only if justified. No hosted setting changes were made.
+4. Verify deployment parity in **Vercel → station-kara project → production deployment → Source**: compare commit SHA with the inspected HEAD and build settings/environment project URL. Check whether the custom domain aliases that deployment. A matching HTML title is insufficient. This patch remains local and cannot already match production.
+5. Run diagnostics after health recovers. Verify functions through pg_proc signatures/definitions, not the migration history screen. If SQL sees a function but PostgREST returns PGRST202, check exposed schema, exact argument signature, privileges and schema cache before considering an owner-reviewed schema reload.
+6. For performance acceptance use the existing `?perf=1` instrumentation and `window.__altechPerf.summary()` / `.export()` in a controlled authenticated staging session. Record phase durations, request counts, errors and response sizes; sanitize any HAR before sharing. Compare healthy startup, forced 503/timeout, absent-RPC, tab return, logout and rapid user switch. The deterministic tests establish concurrency/retry bounds; they do not establish production latency improvement. Browser end-to-end auth and live backend tests remain unverified.
+
+## Validation
+
+- `npm run lint`: TypeScript `tsc --noEmit` passed.
+- `npm run build`: Vite frontend and esbuild server build passed.
+- `./node_modules/.bin/tsx src/lib/requestGate.test.ts`: passed deduplication, 48-read maximum concurrency of three, circuit suppression (two network attempts with limit one), exclusive recovery probe, missing-RPC classification, delayed stale-role completion, and four hydration states.
+- `./node_modules/.bin/tsx src/lib/startupTransport.test.ts`: passed response cloning, role-RPC deduplication, isolation between auth scopes, missing-RPC propagation and shared transport circuit.
+- Existing scripts run individually with `timeout 45s ./node_modules/.bin/tsx "$test"`, discovered by `rg --files src api -g '*.test.ts' -g '*.test.tsx' | sort`: 36 files passed, zero failed (34 existing plus two added).
+- `git diff --check`: passed.
+- No SQL executed; no push/deploy; no live measurements claimed.
+
+Rollback of the application patch is a normal code revert followed by a separately authorized deployment; no database rollback or data rewrite is required. Avoid restoring timeout-triggered fan-out during an ongoing incident.

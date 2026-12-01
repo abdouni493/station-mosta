@@ -1,3 +1,4 @@
+import { backendReads } from './requestGate';
 /**
  * ─── SUPABASE CLIENT (live backend) ────────────────────────────────────────────
  * Real Supabase connection for the StationPro app. It keeps the EXACT same public
@@ -179,7 +180,7 @@ async function fetchWithRetry(
   const method = (init?.method ?? 'GET').toUpperCase();
   const callerSignal = init?.signal ?? undefined;
   const url = urlOf(input);
-  const isRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  const isRead = method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_tables_fingerprint)$/.test(url.split('?')[0]);
   // Rejouer une requête n'est sûr que si la rejouer ne change rien de plus :
   // lectures, PATCH / DELETE de PostgREST (on réécrit les mêmes valeurs, on
   // supprime la même ligne), upserts, et les insertions — dont un doublon au
@@ -205,6 +206,7 @@ async function fetchWithRetry(
       budget,
     );
     callerSignal?.addEventListener('abort', onCallerAbort);
+    if (callerSignal?.aborted) onCallerAbort();
 
     // Instrumentation (désactivée par défaut — voir lib/perf.ts). Chaque
     // tentative est mesurée séparément, pour que les reprises apparaissent telles
@@ -234,6 +236,10 @@ async function fetchWithRetry(
       if (retryable && attempt < maxRetries) {
         await sleep(retryDelayMs(attempt, res));
         continue;
+      }
+      if (isRead && url.includes('/rest/v1/')) {
+        const bytes = res.status === 204 || method === 'HEAD' ? null : await res.arrayBuffer();
+        return new Response(bytes, { status: res.status, statusText: res.statusText, headers: res.headers });
       }
       return res;
     } catch (err) {
@@ -288,10 +294,26 @@ export function writeKind(method: string, url: string, init?: RequestInit): 'ide
 /** In-flight refresh, shared by every caller so a burst becomes one request. */
 let refreshInFlight: Promise<Response> | null = null;
 
-async function resilientFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+export async function resilientFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = urlOf(input);
 
-  if (!isRefreshTokenRequest(url)) return fetchWithRetry(input, init);
+  if (!isRefreshTokenRequest(url)) {
+    const method = (init?.method || 'GET').toUpperCase();
+    const readRpc = /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_tables_fingerprint)$/.test(url.split('?')[0]);
+    if (url.includes('/rest/v1/') && (method === 'GET' || method === 'HEAD' || readRpc)) {
+      const headers = [...new Headers(init?.headers).entries()].sort();
+      const key = JSON.stringify([method, url, headers, init?.body]);
+      const response = await backendReads.run(key, async () => {
+        if (init?.signal?.aborted) throw init.signal.reason;
+        const r = await fetchWithRetry(input, init, 0);
+        if (r.status === 429 || r.status >= 500) throw new Error(`Backend unavailable (HTTP ${r.status})`);
+        // Buffer before releasing the slot: headers alone do not finish a read.
+        return new Response(r.status === 204 || method === 'HEAD' ? null : await r.arrayBuffer(), { status: r.status, statusText: r.statusText, headers: r.headers });
+      });
+      return response.clone();
+    }
+    return fetchWithRetry(input, init);
+  }
 
   if (!refreshInFlight) {
     refreshInFlight = fetchWithRetry(input, init, MAX_AUTH_RETRIES)
@@ -344,26 +366,20 @@ async function rawFetch(url: string, ms: number, headers?: Record<string, string
 }
 
 export async function probeBackend(): Promise<BackendStatus> {
-  // 1. Une vraie requête de données, courte : c'est elle qui compte.
-  const data = await rawFetch(
-    `${SUPABASE_URL}/rest/v1/station_settings?select=id&limit=1`, 6_000,
-    { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
-  );
-  if (data && data.status < 500) return 'ok';
+  try {
+    const r = await resilientFetch(`${SUPABASE_URL}/rest/v1/station_settings?select=id&limit=1`, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+    });
+    return r.ok ? 'ok' : 'database';
+  } catch { return 'database'; }
 
-  // 2. Pas de données. La passerelle répond-elle quand même ? Sans clé elle rend
-  //    un 401 immédiat SANS toucher à la base — c'est le test qui sépare
-  //    « réseau coupé » de « base en carafe ».
-  const gateway = await rawFetch(`${SUPABASE_URL}/rest/v1/`, 5_000);
-  return gateway ? 'database' : 'offline';
 }
 
 /** Message prêt à afficher pour chaque état — même vocabulaire partout. */
 export const BACKEND_STATUS_MESSAGE: Record<Exclude<BackendStatus, 'ok'>, string> = {
   database:
-    "Le serveur de données ne répond pas (base saturée ou en redémarrage). "
-    + "Votre connexion Internet fonctionne : il n'y a rien à faire sur ce poste, "
-    + "réessayez dans quelques minutes.",
+    "Le service de données ne peut pas être vérifié pour le moment. "
+    + "La cause peut être le réseau, l’accès ou le serveur. Réessayez dans quelques instants.",
   offline:
     "Serveur injoignable depuis ce poste. Vérifiez la connexion Internet, puis réessayez.",
 };
@@ -539,7 +555,7 @@ const DEMO_PASSWORD = 'stationpro';
  * accepté ne doit donc pas se déguiser en « aucun rôle » — d'où le second essai.
  */
 async function resolveRole(): Promise<string | null> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 1; attempt++) {
     try {
       const { data, error } = await supabase.rpc('get_my_role');
       if (!error) return (data as string | null) ?? null;

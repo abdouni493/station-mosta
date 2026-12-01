@@ -1,3 +1,4 @@
+import { missingRpc, SessionEpoch } from '../lib/requestGate';
 import { useState, useEffect, useRef } from 'react';
 import { supabase, signOut, readPersistedSession } from '../lib/supabase';
 
@@ -46,40 +47,9 @@ const SAFETY_TIMEOUT_MS = SESSION_FETCH_TIMEOUT_MS + ROLE_LOOKUP_TIMEOUT_MS + 3_
 /** Ce que l'application attend — affiché sur l'écran de chargement. */
 export type AuthPhase = 'session' | 'role' | null;
 
-// ─── Cache du rôle résolu ───────────────────────────────────────────────────────
-/**
- * Le rôle est mémorisé PAR UTILISATEUR après chaque résolution réussie. Au
- * démarrage suivant, l'application s'ouvre immédiatement avec ce rôle — zéro
- * requête sur le chemin critique — pendant que la vérification serveur tourne
- * en arrière-plan et corrige le rôle si besoin.
- *
- * C'est ce qui a manqué pendant l'incident du 2026-08-10 : la base saturée ne
- * répondait pas, la recherche du rôle expirait, et des utilisateurs pourtant
- * déjà connus de ce poste étaient rétrogradés « pompiste » à chaque
- * rechargement. Le cache n'est qu'un confort d'affichage : les données restent
- * protégées par RLS côté serveur quel que soit le rôle affiché.
- */
+// Roles are validated for each session; persisted UI roles never grant access.
 const ROLE_CACHE_KEY = 'stationpro.role';
-
 const VALID_ROLES: UserRole[] = ['admin', 'pompiste', 'chef_brigade', 'gerant', 'magasin', 'module_worker'];
-
-function readCachedRole(uid: string): UserRole | null {
-  try {
-    const raw = globalThis.localStorage?.getItem(ROLE_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed?.uid !== uid) return null;
-    return VALID_ROLES.includes(parsed?.role) ? (parsed.role as UserRole) : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedRole(uid: string, role: UserRole) {
-  try {
-    globalThis.localStorage?.setItem(ROLE_CACHE_KEY, JSON.stringify({ uid, role, at: new Date().toISOString() }));
-  } catch { /* stockage plein ou indisponible — le cache est un confort */ }
-}
 
 function clearCachedRole() {
   try { globalThis.localStorage?.removeItem(ROLE_CACHE_KEY); } catch { /* idem */ }
@@ -113,7 +83,7 @@ export function useAuth() {
   const [auth, setAuth] = useState<AuthState>({
     session:         null,
     user:            null,
-    userRole:        'admin',
+    userRole:        'pompiste',
     userId:          undefined,
     isLoading:       true,
     isAuthenticated: false,
@@ -124,6 +94,7 @@ export function useAuth() {
 
   // Prevent state updates after the component unmounts
   const mountedRef = useRef(true);
+  const sessionEpoch = useRef(new SessionEpoch());
   const profileFetchRef = useRef<Promise<void> | null>(null);
   // True once fetchRole() has answered — the safety backstop below must not
   // release the UI with the default 'admin' role while it is still pending.
@@ -138,9 +109,9 @@ export function useAuth() {
 
   // Override auth state (called from Login page after manual login flow)
   const setManualAuth = (role: UserRole, userId?: string) => {
+    sessionEpoch.current.next();
     setPhase(null);
     roleResolved.current = true;
-    if (userId) writeCachedRole(userId, role);
     setAuth(prev => ({
       ...prev,
       userRole:        role,
@@ -168,109 +139,39 @@ export function useAuth() {
   };
 
   const logout = async () => {
-    await signOut();
+    sessionEpoch.current.next();
+    roleResolved.current = false;
     clearCachedRole();
     localStorage.removeItem('supabase.auth.token');
     setAuth({
       session:         null,
       user:            null,
-      userRole:        'admin',
+      userRole:        'pompiste',
       userId:          undefined,
       isLoading:       false,
       isAuthenticated: false,
     });
+    await signOut();
   };
 
   // Resolve role via RPC — works for both admin_profiles AND all worker tables.
-  // Falls back to 'admin' on error so the app never gets stuck in an unauthenticated state
-  // when the RPC doesn't exist yet (pre-migration environments).
+  // Fail closed. Only a missing RPC permits compatibility lookups.
   const fetchRole = async (_userId: string): Promise<UserRole> => {
-    try {
-      const { data, error } = await supabase.rpc('get_my_role');
-      if (error) {
-        console.warn('[useAuth] get_my_role error:', error.message);
-        // Fallback: check admin_profiles directly
-        const { data: profile } = await supabase
-          .from('admin_profiles')
-          .select('role')
-          .eq('id', _userId)
-          .maybeSingle();
-        if (profile?.role) return profile.role as UserRole;
-
-        // If not an admin profile, try worker tables by auth_user_id
-        try {
-          const pimp = await supabase.from('pompistes').select('id').eq('auth_user_id', _userId).maybeSingle();
-          if (pimp.data) return 'pompiste';
-        } catch (e) {}
-        try {
-          const chef = await supabase.from('brigade_chefs').select('id').eq('auth_user_id', _userId).maybeSingle();
-          if (chef.data) return 'chef_brigade';
-        } catch (e) {}
-        try {
-          const ger = await supabase.from('gerants').select('id').eq('auth_user_id', _userId).maybeSingle();
-          if (ger.data) return 'gerant';
-        } catch (e) {}
-        try {
-          const mag = await supabase.from('magasin_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-          if (mag.data) return 'magasin';
-        } catch (e) {}
-        try {
-          const mod = await supabase.from('module_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-          if (mod.data) return 'module_worker';
-        } catch (e) {}
-
-        // As a last resort, do NOT default to admin — treat as no-access worker
-        return 'pompiste';
-      }
-      // RPC succeeded — verify 'admin' claims; fall through on null or unverified admin
-      let resolved = data as UserRole | null;
-
-      if (resolved === 'admin') {
-        // Confirm the user is really in admin_profiles before trusting the claim
-        const { data: ap } = await supabase
-          .from('admin_profiles').select('id').eq('id', _userId).maybeSingle();
-        if (ap) return 'admin'; // confirmed
-        resolved = null; // not actually an admin — fall through to worker lookup
-      } else if (resolved) {
-        return resolved; // pompiste / chef_brigade / gerant / magasin — trust it
-      }
-
-      // RPC returned null or unverified 'admin' — query tables directly
-      const { data: profile } = await supabase
-        .from('admin_profiles').select('role').eq('id', _userId).maybeSingle();
-      if (profile?.role) return profile.role as UserRole;
-
-      const pimp = await supabase.from('pompistes').select('id').eq('auth_user_id', _userId).maybeSingle();
-      if (pimp.data) return 'pompiste';
-      const chef = await supabase.from('brigade_chefs').select('id').eq('auth_user_id', _userId).maybeSingle();
-      if (chef.data) return 'chef_brigade';
-      const ger = await supabase.from('gerants').select('id').eq('auth_user_id', _userId).maybeSingle();
-      if (ger.data) return 'gerant';
-      const mag = await supabase.from('magasin_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-      if (mag.data) return 'magasin';
-      const mod = await supabase.from('module_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-      if (mod.data) return 'module_worker';
-
-      return 'pompiste'; // unknown — deny admin access
-    } catch (err) {
-      console.error('[useAuth] fetchRole failed:', err);
-      // If RPC fails entirely, try to infer role from worker tables
-      try {
-        const pimp = await supabase.from('pompistes').select('id').eq('auth_user_id', _userId).maybeSingle();
-        if (pimp.data) return 'pompiste';
-        const chef = await supabase.from('brigade_chefs').select('id').eq('auth_user_id', _userId).maybeSingle();
-        if (chef.data) return 'chef_brigade';
-        const ger = await supabase.from('gerants').select('id').eq('auth_user_id', _userId).maybeSingle();
-        if (ger.data) return 'gerant';
-        const mag = await supabase.from('magasin_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-        if (mag.data) return 'magasin';
-        const mod = await supabase.from('module_workers').select('id').eq('auth_user_id', _userId).maybeSingle();
-        if (mod.data) return 'module_worker';
-      } catch (e) {
-        console.error('[useAuth] fallback worker lookup failed:', e);
-      }
-      return 'pompiste';
+    const { data, error } = await supabase.rpc('get_my_role');
+    if (error && !missingRpc(error)) throw new Error(error.message);
+    if (!error && data && VALID_ROLES.includes(data) && data !== 'admin') return data;
+    // Compatibility lookup only for an absent function or an unassigned role.
+    const { data: profile, error: profileError } = await supabase.from('admin_profiles')
+      .select('role').eq('id', _userId).maybeSingle();
+    if (profileError) throw new Error(profileError.message);
+    if (profile && VALID_ROLES.includes(profile.role)) return profile.role;
+    for (const [table, role] of [['pompistes', 'pompiste'], ['brigade_chefs', 'chef_brigade'],
+      ['gerants', 'gerant'], ['magasin_workers', 'magasin'], ['module_workers', 'module_worker']] as const) {
+      const result = await supabase.from(table).select('id').eq('auth_user_id', _userId).maybeSingle();
+      if (result.error) throw new Error(result.error.message);
+      if (result.data) return role;
     }
+    return 'pompiste';
   };
 
   /**
@@ -284,14 +185,19 @@ export function useAuth() {
    * on <AppLoader /> for ever.
    */
   const resolveRole = (uid: string) => {
+    const epoch = sessionEpoch.current.next();
+    roleResolved.current = false;
+    setAuth(prev => ({ ...prev, userRole: 'pompiste' }));
+    const current = () => mountedRef.current && sessionEpoch.current.current(epoch);
     const lookup = fetchRole(uid);
     if (mountedRef.current) setPhase('role');
 
     lookup.then(role => {
+      if (!current()) return;
       roleResolved.current = true;
-      writeCachedRole(uid, role);
       if (mountedRef.current) { setPhase(null); setAuth(prev => ({ ...prev, userRole: role, isLoading: false })); }
     }).catch(() => {
+      if (!current()) return;
       roleResolved.current = true;
       if (mountedRef.current) { setPhase(null); setAuth(prev => ({ ...prev, isLoading: false })); }
     });
@@ -299,7 +205,7 @@ export function useAuth() {
     profileFetchRef.current = withTimeout(lookup, ROLE_LOOKUP_TIMEOUT_MS, 'role lookup')
       .then(() => undefined)
       .catch((err: Error) => {
-        if (roleResolved.current) return; // the lookup answered in time
+        if (!current() || roleResolved.current) return; // the lookup answered in time
         console.warn('[useAuth]', err.message, '— releasing the UI with least privilege');
         if (mountedRef.current) {
           setPhase(null);
@@ -312,6 +218,7 @@ export function useAuth() {
     mountedRef.current = true;
     let safetyTimeout: NodeJS.Timeout | null = null;
 
+    const initEpoch = sessionEpoch.current.next();
     async function initAuth() {
       try {
         // Step 1: Try to get session from Supabase. The timeout is generous
@@ -347,7 +254,7 @@ export function useAuth() {
           if (timeoutHandle) clearTimeout(timeoutHandle);
         }
 
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || !sessionEpoch.current.current(initEpoch)) return;
 
         // Step 2: If we have a session, immediately show authenticated state
         // and fetch profile in background
@@ -357,11 +264,11 @@ export function useAuth() {
           // en arrière-plan (resolveRole) corrigera le rôle s'il a changé.
           // Sans cache (premier passage), le chargeur reste affiché jusqu'à la
           // réponse — jamais de barre latérale admin montrée à un employé.
-          const cached = readCachedRole(session.user.id);
+          const cached: UserRole | null = null; // Revalidate privileges for every new session.
           setAuth({
             session,
             user:            session.user,
-            userRole:        cached ?? 'admin',
+            userRole:        cached ?? 'pompiste',
             userId:          session.user.id,
             isLoading:       !cached,
             isAuthenticated: true,
@@ -376,7 +283,7 @@ export function useAuth() {
           setAuth({
             session:         null,
             user:            null,
-            userRole:        'admin',
+            userRole:        'pompiste',
             userId:          undefined,
             isLoading:       false,
             isAuthenticated: false,
@@ -460,11 +367,11 @@ export function useAuth() {
 
           // Rôle en cache (utilisateur déjà vu sur ce poste) : ouverture
           // immédiate ; sinon le chargeur reste jusqu'à la réponse du serveur.
-          const cached = readCachedRole(session.user.id);
+          const cached: UserRole | null = null; // Revalidate privileges for every new session.
           setAuth({
             session,
             user:            session.user,
-            userRole:        cached ?? 'admin',
+            userRole:        cached ?? 'pompiste',
             userId:          session.user.id,
             isLoading:       !cached,
             isAuthenticated: true,
@@ -473,12 +380,15 @@ export function useAuth() {
 
           resolveRole(session.user.id);
         } else if (event === 'SIGNED_OUT') {
+          sessionEpoch.current.next();
+          roleResolved.current = false;
+          clearCachedRole();
           if (mountedRef.current) {
             setPhase(null);
             setAuth({
               session:         null,
               user:            null,
-              userRole:        'admin',
+              userRole:        'pompiste',
               userId:          undefined,
               isLoading:       false,
               isAuthenticated: false,
@@ -493,8 +403,16 @@ export function useAuth() {
       }
     );
 
+    const retryRole = () => {
+      const uid = authRef.current.session?.user.id;
+      if (uid) resolveRole(uid);
+    };
+    window.addEventListener('station:retry-hydration', retryRole);
+
     return () => {
+      window.removeEventListener('station:retry-hydration', retryRole);
       mountedRef.current = false;
+      sessionEpoch.current.next();
       if (safetyTimeout) clearTimeout(safetyTimeout);
       subscription.unsubscribe();
     };

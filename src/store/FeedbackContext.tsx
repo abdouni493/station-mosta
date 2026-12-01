@@ -30,6 +30,7 @@ export interface FeedbackContextValue {
   loading: boolean;
   /** La migration n'a pas encore été passée sur cette base. */
   tableMissing: boolean;
+  error?: string;
   refresh: () => Promise<void>;
   markRead: (id: string, by?: string) => Promise<{ ok: boolean; error?: string }>;
   markUnread: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -43,6 +44,7 @@ const Ctx = createContext<FeedbackContextValue | null>(null);
 
 export function FeedbackProvider({ children }: { children: React.ReactNode }) {
   const [feedbacks, setFeedbacks] = useState<ClientFeedback[]>([]);
+  const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [tableMissing, setTableMissing] = useState(false);
   /** Un chargement à la fois : le temps réel peut en déclencher plusieurs d'affilée. */
@@ -51,7 +53,10 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
   const refresh = useCallback(async () => {
     if (inFlight.current) return inFlight.current;
     const run = (async () => {
+      setLoading(true);
+      try {
       const rows = await loadClientFeedbacks();
+      setError(undefined);
       if (rows === null) {
         // Table absente ou lecture refusée : on garde ce qu'on avait plutôt que
         // de vider l'écran sur un incident réseau passager.
@@ -60,7 +65,8 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
         setTableMissing(false);
         setFeedbacks(rows);
       }
-      setLoading(false);
+      } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      finally { setLoading(false); }
     })();
     inFlight.current = run;
     try { await run; } finally { inFlight.current = null; }
@@ -116,9 +122,9 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
   }, [feedbacks]);
 
   const value = useMemo<FeedbackContextValue>(() => ({
-    feedbacks, unreadByPart, loading, tableMissing,
+    feedbacks, unreadByPart, loading, tableMissing, error,
     refresh, markRead, markUnread, markAllRead, remove,
-  }), [feedbacks, unreadByPart, loading, tableMissing, refresh, markRead, markUnread, markAllRead, remove]);
+  }), [feedbacks, unreadByPart, loading, tableMissing, error, refresh, markRead, markUnread, markAllRead, remove]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

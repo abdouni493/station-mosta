@@ -351,6 +351,9 @@ const DbLoader = () => (
 const HydrationErrorBanner = () => {
   const { failed, startupError } = useHydrationSummary();
   const [dismissed, setDismissed] = useState(false);
+  const [retryAt, setRetryAt] = useState(0);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
 
   if (dismissed) return null;
   if (!startupError && failed.length === 0) return null;
@@ -381,10 +384,11 @@ const HydrationErrorBanner = () => {
         </div>
         <div className="flex flex-col gap-1.5 flex-shrink-0">
           <button
-            onClick={() => window.location.reload()}
+            disabled={now < retryAt}
+            onClick={() => { setRetryAt(Date.now() + 30_000); window.dispatchEvent(new Event('station:retry-hydration')); }}
             className="px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider text-white bg-[#003087] hover:bg-[#002470] transition-colors"
           >
-            Réessayer
+            {now < retryAt ? 'Patientez…' : 'Réessayer'}
           </button>
           <button
             onClick={() => setDismissed(true)}

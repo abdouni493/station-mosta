@@ -1,3 +1,6 @@
+const PHASE1_KEYS = ['tanks', 'pumps', 'pump_nozzles', 'tracks', 'drivers', 'products', 'product_brands', 'pompistes', 'brigade_chefs', 'gerants', 'magasin_workers', 'clients', 'suppliers', 'chef_pompiste_assignments', 'permission_templates', 'station_settings'];
+const PHASE2_KEYS = ['brigades', 'brigade_pompiste_assignments', 'bank_accounts', 'treasury_transactions', 'pompiste_decalage_history', 'tpe_transactions', 'brigade_decalage_alerts', 'brigade_accounting', 'brigade_accounting_justifications', 'fuel_sales', 'shop_sales', 'delivery_notes', 'purchases', 'expenses', 'inventories', 'daily_reports', 'worker_acomptes', 'worker_absences', 'worker_payment_records', 'delivery_note_payments', 'delivery_note_photos', 'delivery_note_items', 'purchase_items', 'purchase_payments', 'shop_sale_items', 'supplier_appointments', 'supplier_debt_payments', 'client_appointments', 'client_transactions', 'fuel_invoices', 'fuel_invoice_bls', 'fuel_receipts', 'fuel_receipt_invoices'];
+import { missingRpc } from '../lib/requestGate';
 import React, {
   createContext,
   useContext,
@@ -1967,23 +1970,24 @@ function rowsWhere(rows: any[] | null | undefined, field: string, key: unknown):
  * d'une phase, au lieu de ~16 puis ~32 allers-retours REST — c'est le gros
  * gain sur réseau lent. Les lignes sont IDENTIQUES à un `select *` (colonnes
  * snake_case) : le mapping d'hydratation ne change pas d'une ligne. Si la
- * fonction manque (SQL pas encore appliqué) ou échoue, on renvoie `null` et
+ * fonction manque (code de signature absent), on renvoie `null` et
  * l'appelant retombe sur les lectures table par table — rien ne casse.
  */
 async function fetchBootstrapBundle(phase: 1 | 2): Promise<Record<string, any> | null> {
   const fn = phase === 1 ? 'app_bootstrap_phase1' : 'app_bootstrap_phase2';
-  try {
-    const { data, error } = await supabase.rpc(fn);
-    if (error) {
-      console.warn(`[hydrate] ${fn} indisponible — lecture table par table:`, error.message);
-      return null;
-    }
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
-    return data as Record<string, any>;
-  } catch (e) {
-    console.warn(`[hydrate] ${fn} a échoué — lecture table par table:`, e);
-    return null;
+  const { data, error } = await supabase.rpc(fn);
+  if (error) {
+    if (missingRpc(error)) return null;
+    throw new Error(`${fn}: ${error.message}`);
   }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${fn}: invalid bundle`);
+  const expected = phase === 1 ? PHASE1_KEYS : PHASE2_KEYS;
+  for (const key of expected) {
+    if (key === 'station_settings' ? !(key in data) : !Array.isArray(data[key]))
+      throw new Error(`${fn}: incompatible bundle (${key})`);
+  }
+  return data;
+
 }
 
 /** Jointure PURE comptabilités de brigade + leurs justifications. Partagée par
@@ -2006,7 +2010,7 @@ async function loadBrigadeAccountingsWithJustifications(): Promise<BrigadeAccoun
   // plus anciennes ne remontaient plus — et l'historique d'un client se
   // réduisait alors aux dernières brigades chargées.
   const [accountingsRaw, justifRaw] = await Promise.all([
-    db.getBrigadeAccountings().catch(() => []),
+    db.getBrigadeAccountings(),
     dbSelectAll<any>('brigade_accounting_justifications'),
   ]);
   return mergeBrigadeAccountings(accountingsRaw as any[], justifRaw ?? []);
@@ -2073,8 +2077,8 @@ export async function fetchBrigadeAccounting(brigadeId: string): Promise<Brigade
 async function loadClientsEnriched(): Promise<Client[]> {
   const [rows, appts, txs] = await Promise.all([
     db.getClients(),
-    dbSelectAll<any>('client_appointments').catch(() => []),
-    dbSelectAll<any>('client_transactions').catch(() => []),
+    dbSelectAll<any>('client_appointments'),
+    dbSelectAll<any>('client_transactions'),
   ]);
   return (rows as any[]).map(c => {
     const m = mapClient(c);
@@ -2090,8 +2094,8 @@ async function loadClientsEnriched(): Promise<Client[]> {
 async function loadSuppliersEnriched(): Promise<Supplier[]> {
   const [rows, appts, payments] = await Promise.all([
     db.getSuppliers(),
-    supabase.from('supplier_appointments').select('*').then(r => r.data ?? []),
-    supabase.from('supplier_debt_payments').select('*').then(r => r.data ?? []),
+    supabase.from('supplier_appointments').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('supplier_debt_payments').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
   ]);
   return (rows as any[]).map(s => {
     const m = mapSupplier(s);
@@ -2111,7 +2115,7 @@ async function loadSuppliersEnriched(): Promise<Supplier[]> {
 async function loadShopSalesEnriched(): Promise<ShopSale[]> {
   const [rows, items] = await Promise.all([
     dbSelectAll<any>('shop_sales'),
-    dbSelectAll<any>('shop_sale_items', { orderBy: 'sale_id', ascending: true }).catch(() => []),
+    dbSelectAll<any>('shop_sale_items', { orderBy: 'sale_id', ascending: true }),
   ]);
   return (rows as any[]).map(s => {
     const m = mapShopSale(s);
@@ -2129,10 +2133,10 @@ async function loadShopSalesEnriched(): Promise<ShopSale[]> {
 async function loadPompistesEnriched(): Promise<Pompiste[]> {
   const [rows, acomptes, absences, payments, decalage] = await Promise.all([
     db.getPompistes(),
-    supabase.from('worker_acomptes').select('*').eq('worker_type', 'pompiste').then(r => r.data ?? []),
-    supabase.from('worker_absences').select('*').eq('worker_type', 'pompiste').then(r => r.data ?? []),
-    supabase.from('worker_payment_records').select('*').eq('worker_type', 'pompiste').then(r => r.data ?? []),
-    supabase.from('pompiste_decalage_history').select('*').then(r => r.data ?? []),
+    supabase.from('worker_acomptes').select('*').eq('worker_type', 'pompiste').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_absences').select('*').eq('worker_type', 'pompiste').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_payment_records').select('*').eq('worker_type', 'pompiste').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('pompiste_decalage_history').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
   ]);
   return (rows as any[]).map(p => {
     const m = mapPompiste(p);
@@ -2148,10 +2152,10 @@ async function loadPompistesEnriched(): Promise<Pompiste[]> {
 async function loadBrigadeChefsEnriched(): Promise<BrigadeChef[]> {
   const [rows, assignments, acomptes, absences, payments] = await Promise.all([
     db.getBrigadeChefs(),
-    supabase.from('chef_pompiste_assignments').select('chef_id, pompiste_id').then(r => r.data ?? []),
-    supabase.from('worker_acomptes').select('*').eq('worker_type', 'chef_brigade').then(r => r.data ?? []),
-    supabase.from('worker_absences').select('*').eq('worker_type', 'chef_brigade').then(r => r.data ?? []),
-    supabase.from('worker_payment_records').select('*').eq('worker_type', 'chef_brigade').then(r => r.data ?? []),
+    supabase.from('chef_pompiste_assignments').select('chef_id, pompiste_id').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_acomptes').select('*').eq('worker_type', 'chef_brigade').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_absences').select('*').eq('worker_type', 'chef_brigade').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_payment_records').select('*').eq('worker_type', 'chef_brigade').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
   ]);
   return (rows as any[]).map(c => {
     const m = mapBrigadeChef(c);
@@ -2165,9 +2169,9 @@ async function loadBrigadeChefsEnriched(): Promise<BrigadeChef[]> {
 async function loadGerantsEnriched(): Promise<GerantWorker[]> {
   const [rows, acomptes, absences, payments] = await Promise.all([
     db.getGerants(),
-    supabase.from('worker_acomptes').select('*').eq('worker_type', 'gerant').then(r => r.data ?? []),
-    supabase.from('worker_absences').select('*').eq('worker_type', 'gerant').then(r => r.data ?? []),
-    supabase.from('worker_payment_records').select('*').eq('worker_type', 'gerant').then(r => r.data ?? []),
+    supabase.from('worker_acomptes').select('*').eq('worker_type', 'gerant').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_absences').select('*').eq('worker_type', 'gerant').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_payment_records').select('*').eq('worker_type', 'gerant').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
   ]);
   return (rows as any[]).map(g => {
     const m = mapGerant(g);
@@ -2180,9 +2184,9 @@ async function loadGerantsEnriched(): Promise<GerantWorker[]> {
 async function loadMagasinWorkersEnriched(): Promise<MagasinWorker[]> {
   const [rows, acomptes, absences, payments] = await Promise.all([
     db.getMagasinWorkers(),
-    supabase.from('worker_acomptes').select('*').eq('worker_type', 'magasin').then(r => r.data ?? []),
-    supabase.from('worker_absences').select('*').eq('worker_type', 'magasin').then(r => r.data ?? []),
-    supabase.from('worker_payment_records').select('*').eq('worker_type', 'magasin').then(r => r.data ?? []),
+    supabase.from('worker_acomptes').select('*').eq('worker_type', 'magasin').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_absences').select('*').eq('worker_type', 'magasin').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+    supabase.from('worker_payment_records').select('*').eq('worker_type', 'magasin').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
   ]);
   return (rows as any[]).map(w => {
     const m = mapMagasinWorker(w);
@@ -3232,7 +3236,7 @@ async function refetchEntityAfterAction(
       // ── Brigades ──────────────────────────────────────────────────────────
       case 'ADD_BRIGADE': case 'UPDATE_BRIGADE': case 'DELETE_BRIGADE': case 'UPDATE_BRIGADE_STATUS': {
         const raw       = await db.getBrigades();
-        const assignRaw = await supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id').then(r => r.data ?? []);
+        const assignRaw = await supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const brigades  = (raw as any[]).map(b => {
           const m = mapBrigade(b);
           m.pompisteIds = rowsWhere(assignRaw as any[], 'brigade_id', b.id).map(a => a.pompiste_id);
@@ -3268,9 +3272,9 @@ async function refetchEntityAfterAction(
       // ── Delivery Notes ────────────────────────────────────────────────────
       case 'ADD_DELIVERY_NOTE': case 'UPDATE_DELIVERY_NOTE': case 'DELETE_DELIVERY_NOTE': {
         const raw          = await db.getDeliveryNotes();
-        const photosData   = await supabase.from('delivery_note_photos').select('*').then(r => r.data ?? []);
-        const paymentsData = await supabase.from('delivery_note_payments').select('*').then(r => r.data ?? []);
-        const itemsData    = await supabase.from('delivery_note_items').select('*').then(r => r.data ?? []);
+        const photosData   = await supabase.from('delivery_note_photos').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const paymentsData = await supabase.from('delivery_note_payments').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const itemsData    = await supabase.from('delivery_note_items').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const deliveryNotes = (raw as any[]).map(d => {
           const m = mapDeliveryNote(d);
           m.photos   = rowsWhere(photosData as any[], 'delivery_note_id', d.id).map(p => p.photo_url);
@@ -3283,8 +3287,8 @@ async function refetchEntityAfterAction(
       }
       // ── Fuel Invoices ─────────────────────────────────────────────────────
       case 'ADD_FUEL_INVOICE': case 'UPDATE_FUEL_INVOICE': case 'DELETE_FUEL_INVOICE': {
-        const raw    = await supabase.from('fuel_invoices').select('*').order('created_at', { ascending: false }).limit(500).then(r => r.data ?? []);
-        const blsRaw = await supabase.from('fuel_invoice_bls').select('*').then(r => r.data ?? []);
+        const raw    = await supabase.from('fuel_invoices').select('*').order('created_at', { ascending: false }).limit(500).then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const blsRaw = await supabase.from('fuel_invoice_bls').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const fuelInvoices = (raw as any[]).map(r => {
           const m = mapFuelInvoice(r);
           m.deliveryNoteIds = rowsWhere(blsRaw as any[], 'invoice_id', r.id).map(b => b.delivery_note_id);
@@ -3295,8 +3299,8 @@ async function refetchEntityAfterAction(
       }
       // ── Fuel Receipts ─────────────────────────────────────────────────────
       case 'ADD_FUEL_RECEIPT': case 'UPDATE_FUEL_RECEIPT': case 'DELETE_FUEL_RECEIPT': {
-        const raw     = await supabase.from('fuel_receipts').select('*').order('created_at', { ascending: false }).limit(500).then(r => r.data ?? []);
-        const invsRaw = await supabase.from('fuel_receipt_invoices').select('*').then(r => r.data ?? []);
+        const raw     = await supabase.from('fuel_receipts').select('*').order('created_at', { ascending: false }).limit(500).then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const invsRaw = await supabase.from('fuel_receipt_invoices').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const fuelReceipts = (raw as any[]).map(r => {
           const m = mapFuelReceipt(r);
           m.invoiceIds = rowsWhere(invsRaw as any[], 'receipt_id', r.id).map(b => b.invoice_id);
@@ -3409,17 +3413,32 @@ export const AppProvider = ({ children }: AppProviderProps) => {
 
   useEffect(() => {
     let alive = true;
+    let authEventSeen = false;
 
     supabase.auth.getSession()
-      .then(({ data }) => { if (alive) setSessionUserId(data.session?.user?.id ?? null); })
+      .then(({ data }) => { if (alive && !authEventSeen) setSessionUserId(data.session?.user?.id ?? null); })
       .catch(() => { /* keep whatever the stored session said */ });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       // Same id → React bails out, so token refreshes never re-trigger a hydrate.
+      authEventSeen = true;
       if (alive) setSessionUserId(session?.user?.id ?? null);
     });
 
     return () => { alive = false; subscription.unsubscribe(); };
+  }, []);
+
+  const [retryVersion, setRetryVersion] = useState(0);
+  useEffect(() => {
+    let nextRetry = 0;
+    const retry = () => {
+      if (isHydrating.current || Date.now() < nextRetry) return;
+      nextRetry = Date.now() + 30_000;
+      hydratedForUser.current = null;
+      setRetryVersion(v => v + 1);
+    };
+    window.addEventListener('station:retry-hydration', retry);
+    return () => window.removeEventListener('station:retry-hydration', retry);
   }, []);
 
   // ── Initial hydration from Supabase (two-phase progressive loading) ────────
@@ -3450,31 +3469,9 @@ export const AppProvider = ({ children }: AppProviderProps) => {
 
     async function hydrate() {
       dispatch({ type: 'SET_LOADING', payload: true });
+      dispatch({ type: 'SET_HYDRATION_STATUS', payload: { __startup: { state: 'loading' }, __phase2: { state: 'loading' } } });
 
-      // ── DB Connectivity diagnostic ───────────────────────────────────────
-      // Try a tiny read on startup. If it fails (RLS, wrong credentials, network)
-      // we surface a visible error instead of loading silently for 30 s.
-      // Lancé EN PARALLÈLE du chargement : il ajoutait un aller-retour complet
-      // avant la première requête utile.
-      void supabase.from('station_settings').select('id').limit(1).then(({ error: connectErr }) => {
-        if (cancelled) return;
-        if (connectErr) {
-          console.error('[DB] Connectivity check failed:', connectErr.message, connectErr);
-          dispatch({
-            type: 'ADD_TOAST',
-            payload: {
-              type: 'error',
-              message:
-                `⚠️ Connexion à la base de données échouée: ${connectErr.message}. ` +
-                `Vérifiez vos politiques RLS Supabase et rechargez la page.`,
-            },
-          });
-        } else {
-          console.log('[DB] Connectivity check OK');
-        }
-      });
-
-      // 15-second timeout guards Phase 1 only (Phase 2 uses safeQ per table)
+      // Release the shell after five seconds; keep hydration explicitly pending.
       phase1Timeout = setTimeout(() => {
         if (!cancelled) {
           console.error('[hydrate] Phase 1 timeout: releasing loading spinner');
@@ -3492,7 +3489,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
             },
           });
         }
-      }, 15000);
+      }, 5000);
 
       try {
         // ── PHASE 1: Small/critical tables → unblock the UI ─────────────
@@ -3534,8 +3531,8 @@ export const AppProvider = ({ children }: AppProviderProps) => {
               db.getClients(),
               db.getSuppliers(),
               db.getSettings(),
-              supabase.from('chef_pompiste_assignments').select('chef_id, pompiste_id').then(r => r.data ?? []),
-              db.getPermissionTemplates().catch(() => []),
+              supabase.from('chef_pompiste_assignments').select('chef_id, pompiste_id').then(r => { if (r.error) throw r.error; return r.data ?? []; }),
+              db.getPermissionTemplates(),
             ]);
         const [
           tanksRaw, pumpsRaw, nozzlesRaw, tracksRaw, driversRaw,
@@ -3614,6 +3611,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         // diagnostic. Elle rend quand même `[]` pour que le reste s'affiche — le
         // statut dit que ce vide est une ERREUR, pas « rien à afficher ».
         const safeQ = async <T,>(name: string, fn: () => Promise<T>): Promise<T> => {
+          if (!cancelled) dispatch({ type: 'SET_HYDRATION_STATUS', payload: { [name]: { state: 'loading', at: Date.now() } } });
           try {
             const r = await fn();
             if (!cancelled) dispatch({ type: 'SET_HYDRATION_STATUS', payload: { [name]: { state: 'ready', at: Date.now() } } });
@@ -3626,7 +3624,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
                 payload: { [name]: { state: 'error', error: err instanceof Error ? err.message : String(err), at: Date.now() } },
               });
             }
-            return [] as unknown as T;
+            throw err;
           }
         };
 
@@ -3681,6 +3679,8 @@ export const AppProvider = ({ children }: AppProviderProps) => {
             .map(b => ({ ...b, balance: bankBalanceOf(b, treasuryTransactions) }));
           dispatch({ type: 'HYDRATE', payload: { brigades, treasuryTransactions, bankAccounts } });
         });
+
+        void historyP.catch(() => {}); // observed now; awaited below before applying data
 
         const [
           decalageHistoryRaw, tpeRaw, alertsRaw, brigadeAccountings,
@@ -3794,6 +3794,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
             if (error) throw error; return data ?? [];
           }),
         ]);
+
 
         if (cancelled) return;
 
@@ -3938,6 +3939,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
           },
         });
 
+        dispatch({ type: 'SET_HYDRATION_STATUS', payload: { __phase2: { state: 'ready' } } });
         console.log('[hydrate] Phase 2 complete — all data loaded');
 
       } catch (err) {
@@ -3948,7 +3950,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         dispatch({ type: 'HYDRATE', payload: { isSyncing: false } });
         dispatch({
           type: 'SET_HYDRATION_STATUS',
-          payload: { __startup: { state: 'error', error: err instanceof Error ? err.message : 'Erreur inconnue', at: Date.now() } },
+          payload: { __phase2: { state: 'error' }, __startup: { state: 'error', error: err instanceof Error ? err.message : 'Erreur inconnue', at: Date.now() } },
         });
         dispatch({
           type: 'ADD_TOAST',
@@ -3964,9 +3966,10 @@ export const AppProvider = ({ children }: AppProviderProps) => {
     hydrate().finally(() => { isHydrating.current = false; });
     return () => {
       cancelled = true;
+      hydratedForUser.current = null;
       clearTimeout(phase1Timeout);
     };
-  }, [dispatch, sessionUserId]);
+  }, [dispatch, sessionUserId, retryVersion]);
 
   // ── Realtime subscriptions ────────────────────────────────────────────────
   // Wire up the existing subscribeTable() helper so DB changes DZDe by other
@@ -3977,6 +3980,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
     if (!sessionUserId) return;
 
     // Map each table to a lightweight re-fetch that returns the new state slice
+    let stopped = false;
     type SliceFn = () => Promise<Partial<AppState>>;
     const tableMap: Record<string, SliceFn> = {
       tanks:   async () => ({ tanks:           ((await db.getTanks())        as any[]).map(mapTank) }),
@@ -4012,7 +4016,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
       },
       brigades: async () => {
         const raw       = await db.getBrigades();
-        const assignRaw = await supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id').then(r => r.data ?? []);
+        const assignRaw = await supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const brigadeAccountings = await loadBrigadeAccountingsWithJustifications();
         return { brigades: (raw as any[]).map(b => { const m = mapBrigade(b); m.pompisteIds = rowsWhere(assignRaw as any[], 'brigade_id', b.id).map(a => a.pompiste_id); return m; }), brigadeAccountings };
       },
@@ -4026,9 +4030,9 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         // Rebuild WITH sub-records — a lossy refetch here would drop `items`,
         // and later edits/deletes would then roll back only the first cuve.
         const raw          = await db.getDeliveryNotes();
-        const photosData   = await supabase.from('delivery_note_photos').select('*').then(r => r.data ?? []);
-        const paymentsData = await supabase.from('delivery_note_payments').select('*').then(r => r.data ?? []);
-        const itemsData    = await supabase.from('delivery_note_items').select('*').then(r => r.data ?? []);
+        const photosData   = await supabase.from('delivery_note_photos').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const paymentsData = await supabase.from('delivery_note_payments').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
+        const itemsData    = await supabase.from('delivery_note_items').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
         const deliveryNotes = (raw as any[]).map(d => {
           const m = mapDeliveryNote(d);
           m.photos   = rowsWhere(photosData as any[], 'delivery_note_id', d.id).map(p => p.photo_url);
@@ -4045,9 +4049,10 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         // nothing at all on the cuves (the rollback reads `items`).
         // Every write path touches the `purchases` row itself, so this one
         // subscription is enough to cover item/payment changes too.
-        const { data }        = await supabase.from('purchases').select('*').order('created_at', { ascending: false }).limit(500);
-        const { data: items } = await supabase.from('purchase_items').select('*');
-        const { data: pays }  = await supabase.from('purchase_payments').select('*');
+        const { data, error: purchaseError } = await supabase.from('purchases').select('*').order('created_at', { ascending: false }).limit(500);
+        const { data: items, error: itemsError } = await supabase.from('purchase_items').select('*');
+        const { data: pays, error: paysError } = await supabase.from('purchase_payments').select('*');
+        if (purchaseError || itemsError || paysError) throw purchaseError || itemsError || paysError;
         return { purchases: buildPurchases((data ?? []) as any[], (items ?? []) as any[], (pays ?? []) as any[]) };
       },
     };
@@ -4067,7 +4072,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
         await whenWritesIdle();
         const generation = writeGeneration;
         const payload = await sliceFn();
-        if (pendingWrites === 0 && generation === writeGeneration) return payload;
+        if (!stopped && pendingWrites === 0 && generation === writeGeneration) return payload;
       }
       return null; // l'écran écrit sans cesse : la prochaine relecture fera foi
     };
@@ -4118,21 +4123,6 @@ export const AppProvider = ({ children }: AppProviderProps) => {
     // comprises. Un changement sur une seule d'entre elles doit relire l'entité :
     // sinon un nouveau règlement client (dans `client_transactions`) passerait
     // inaperçu parce que la ligne `clients` n'a pas bougé.
-    const POLL_COMPONENTS: Record<string, string[]> = {
-      tanks:                 ['tanks'],
-      products:              ['products'],
-      fuel_sales:            ['fuel_sales'],
-      shop_sales:            ['shop_sales', 'shop_sale_items'],
-      purchases:             ['purchases', 'purchase_items', 'purchase_payments'],
-      expenses:              ['expenses'],
-      treasury_transactions: ['treasury_transactions', 'bank_accounts'],
-      brigades:              ['brigades', 'brigade_pompiste_assignments', 'brigade_accounting', 'brigade_accounting_justifications'],
-      clients:               ['clients', 'client_transactions', 'client_appointments'],
-    };
-    const allPhysical = [...new Set(POLLED_TABLES.flatMap(t => POLL_COMPONENTS[t] ?? [t]))];
-    // Dernière empreinte VUE ET APPLIQUÉE, par table physique. Tant qu'elle ne
-    // change pas, inutile de retélécharger la table.
-    const lastFingerprint: Record<string, string> = {};
     const POLL_INTERVAL_MS = 60_000;
     const POLL_MIN_GAP_MS  = 20_000;
     const WARN_AFTER_MS    = 30_000;
@@ -4141,39 +4131,23 @@ export const AppProvider = ({ children }: AppProviderProps) => {
     let warnTimer: ReturnType<typeof setTimeout> | null = null;
     let lastPollAt = 0;
     let pollInFlight = false;
+    let pollCursor = 0;
     let warnedOffline = false;
 
     const refreshPolledTables = async () => {
-      if (pollInFlight || document.visibilityState !== 'visible') return;
+      if (stopped || isHydrating.current || pollInFlight || document.visibilityState !== 'visible') return;
       pollInFlight = true;
       lastPollAt = Date.now();
       try {
-        // UNE sonde légère : l'empreinte de contenu de chaque table physique.
-        // On ne relit que les entités dont au moins une composante a changé.
-        // Sonde absente/en échec → `fps` reste null → on relit TOUT, comme avant.
-        let fps: Record<string, string> | null = null;
-        try {
-          const { data, error } = await supabase.rpc('app_tables_fingerprint', { tbls: allPhysical });
-          if (!error && data && typeof data === 'object' && !Array.isArray(data)) {
-            fps = data as Record<string, string>;
-          }
-        } catch { /* sonde indisponible → relecture complète ci-dessous */ }
-
-        for (const table of POLLED_TABLES) {
+        // One complete entity per tick, including children. No full-table hash.
+        for (const table of [POLLED_TABLES[pollCursor++ % POLLED_TABLES.length]]) {
           const sliceFn = tableMap[table];
           if (!sliceFn) continue;
-          const comps = POLL_COMPONENTS[table] ?? [table];
-          // Sans empreinte : relecture (comportement d'origine). Avec empreinte :
-          // seulement si une composante a changé depuis la dernière APPLICATION.
-          const changed = !fps || comps.some(c => fps![c] !== lastFingerprint[c]);
-          if (!changed) continue;
           try {
             const payload = await freshSlice(sliceFn);
             if (payload) {
               dispatch({ type: 'HYDRATE', payload });
-              // N'enregistre l'empreinte qu'APRÈS application réussie : une
-              // relecture dépassée par une écriture (payload null) sera reprise.
-              if (fps) for (const c of comps) lastFingerprint[c] = fps[c];
+
             }
           } catch (err) {
             console.warn(`[poll] Refresh failed for ${table}:`, err);
@@ -4218,7 +4192,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
                 type: 'warning',
                 message:
                   'Mise à jour en direct indisponible sur ce poste. ' +
-                  'Les données sont actualisées automatiquement chaque minute.',
+                  'Les données sont actualisées progressivement en arrière-plan.',
               },
             });
           }, WARN_AFTER_MS);
@@ -4230,6 +4204,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
     });
 
     return () => {
+      stopped = true;
       unsubs.forEach(u => u());
       unwatchHealth();
       stopPolling();

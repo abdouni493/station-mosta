@@ -47,7 +47,7 @@ export default function FeedbacksBoard({
   part, subtitle, canModify = true, canDelete = true,
 }: FeedbacksBoardProps) {
   const meta = FEEDBACK_PART_META[part];
-  const { loading, tableMissing, markRead, markUnread, markAllRead, remove } = useFeedbacks();
+  const { loading, tableMissing, error, refresh, markRead, markUnread, markAllRead, remove } = useFeedbacks();
   const feedbacks = usePartFeedbacks(part);
   const { currentUserName } = useAppState();
 
@@ -174,10 +174,11 @@ export default function FeedbacksBoard({
         <PeriodFilter period={period} onChange={setPeriod} from={from} to={to} onFrom={setFrom} onTo={setTo} />
       </div>
 
+      {error && <div role="alert">Les avis n’ont pas pu être chargés. Les données affichées peuvent être anciennes. <button onClick={() => void refresh()}>Réessayer</button></div>}
       {filtered.length === 0 ? (
         <EmptyState
           icon={MessageSquare}
-          title={loading ? 'Chargement des avis…' : feedbacks.length === 0 ? 'Aucun avis pour le moment' : 'Aucun avis ne correspond'}
+          title={error ? 'Avis indisponibles' : loading ? 'Chargement des avis…' : feedbacks.length === 0 ? 'Aucun avis pour le moment' : 'Aucun avis ne correspond'}
           message={
             tableMissing
               ? "Le service de retours n'est pas encore activé sur cette base : exécutez la migration supabase/migrations/2026-08-14_client_feedbacks.sql."

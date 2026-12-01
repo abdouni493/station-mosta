@@ -36,6 +36,7 @@ export interface HydrationIssue { key: string; label: string; error?: string }
 export interface HydrationSummary {
   /** Ressources dont la LECTURE a échoué — à signaler, jamais à présenter comme vides. */
   failed: HydrationIssue[];
+  status: 'pending' | 'partial' | 'failed' | 'ready';
   /** Le démarrage a dépassé son délai : données encore en cours d'arrivée. */
   slow: boolean;
   /** Le démarrage a échoué de façon critique. */
@@ -86,6 +87,7 @@ export function summarizeHydration(hydration: HydrationStatus | undefined): Hydr
   failed.sort((a, b) => a.label.localeCompare(b.label, 'fr'));
   return {
     failed,
+    status: Object.values(h).some(s => s.state === 'error') ? (Object.values(h).some(s => s.state === 'ready') ? 'partial' : 'failed') : Object.values(h).some(s => s.state === 'loading' || s.state === 'slow') || !Object.keys(h).length ? 'pending' : 'ready',
     slow: h.__startup?.state === 'slow',
     startupError: h.__startup?.state === 'error',
   };

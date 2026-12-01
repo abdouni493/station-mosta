@@ -198,12 +198,12 @@ export async function loadClientFeedbacks(): Promise<ClientFeedback[] | null> {
     const { data, error } = await supabase
       .from('client_feedbacks').select('*').order('created_at', { ascending: false });
     if (error) {
-      if (!isMissingFeedbackTable(error)) console.warn('[client_feedbacks] load', error.message);
-      return null;
+      if (isMissingFeedbackTable(error)) return null;
+      throw new Error(error.message);
     }
     return ((data || []) as FeedbackRow[]).map(rowToFeedback);
-  } catch {
-    return null;
+  } catch (error) {
+    throw error;
   }
 }
 
