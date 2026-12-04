@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CreditCard, Plus, TrendingDown, Calendar, Banknote, Landmark, Wallet } from 'lucide-react';
+import { CreditCard, Plus, TrendingDown, Calendar, Banknote, Landmark, Wallet, Clock } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { newId, matchesSearch } from '@/src/lib/utils';
 import { ModuleKey, MODULES, BizExpense, bizExpensePaidInCash } from '@/src/lib/bizConfig';
@@ -13,8 +13,22 @@ import { syncBizExpenseLedger, removeBizExpenseLedger } from '@/src/lib/bizExpen
 import {
   PageHeader, StatCard, Badge, SearchInput, CardGrid, GlassCard, EmptyState,
   RowActions, ActionBtn, Edit2, Trash2, Confirm, Modal, Field, Input, Textarea, Select,
-  money, formatDate, PeriodFilter, Period, inPeriod, ViewToggle, Table,
+  money, formatDate, formatTime, PeriodFilter, Period, inPeriod, ViewToggle, Table,
 } from '@/src/components/biz/Kit';
+
+/**
+ * L'HEURE DE CRÉATION D'UNE DÉPENSE.
+ * `date` ne porte que le jour : l'heure vient de `createdAt`, posé à la saisie.
+ * Les dépenses plus anciennes n'en ont pas — on se rabat alors sur l'instant où
+ * la ligne a été écrite (`_upd`, posé par la fusion), puis sur `date` si elle
+ * portait déjà une heure. Rien de lisible → chaîne vide, et l'écran n'affiche
+ * aucune heure plutôt qu'une heure inventée.
+ */
+export function expenseCreatedAt(e: BizExpense): string {
+  const stamp = e.createdAt || (e as any)._upd || (e as any).updatedAt
+    || (/T\d{2}:\d{2}/.test(e.date || '') ? e.date : '');
+  return stamp && !isNaN(new Date(stamp).getTime()) ? formatTime(stamp) : '';
+}
 
 export default function ModuleExpenses({ moduleKey }: { moduleKey: ModuleKey }) {
   const cfg = MODULES[moduleKey];
@@ -35,7 +49,14 @@ export default function ModuleExpenses({ moduleKey }: { moduleKey: ModuleKey }) 
   const cats = useMemo(() => Array.from(new Set(expenses.map(e => e.category).filter(Boolean))) as string[], [expenses]);
   const filtered = useMemo(() => [...expenses]
     .filter(e => matchesSearch(search, e.name, e.category) && inPeriod(e.date, period, from, to))
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()), [expenses, search, period, from, to]);
+    // Même jour, deux dépenses : la plus récemment saisie passe devant — l'heure
+    // affichée et l'ordre de la liste racontent alors la même chose.
+    .sort((a, b) => {
+      const d = new Date(b.date).getTime() - new Date(a.date).getTime();
+      if (d) return d;
+      const at = (e: BizExpense) => new Date(e.createdAt || (e as any)._upd || e.date || 0).getTime() || 0;
+      return at(b) - at(a);
+    }), [expenses, search, period, from, to]);
   const total = filtered.reduce((s, e) => s + e.amount, 0);
   /** Ce qui est réellement sorti du tiroir de la partie sur la période. */
   const totalCash = filtered.filter(bizExpensePaidInCash).reduce((s, e) => s + e.amount, 0);
@@ -84,13 +105,19 @@ export default function ModuleExpenses({ moduleKey }: { moduleKey: ModuleKey }) 
 
       {filtered.length === 0 ? <EmptyState icon={CreditCard} title="Aucune dépense" action={perm.creer ? <button className="btn-primary" onClick={() => setForm('new')}><Plus className="w-4 h-4" /> Nouvelle dépense</button> : undefined} /> : view === 'table' ? (
         <Table head={<>
-          <th className="table-head">Date</th><th className="table-head">Dépense</th>
+          <th className="table-head">Date</th><th className="table-head">Heure</th><th className="table-head">Dépense</th>
           <th className="table-head">Catégorie</th><th className="table-head">Payée depuis</th>
           <th className="table-head text-right">Montant</th><th className="table-head text-right">Actions</th>
         </>}>
           {filtered.map(e => (
             <tr key={e.id}>
               <td className="table-cell whitespace-nowrap text-slate-500">{formatDate(e.date)}</td>
+              {/* L'heure et la minute de la saisie — vide pour les dépenses d'avant. */}
+              <td className="table-cell whitespace-nowrap text-slate-500 tabular-nums">
+                {expenseCreatedAt(e)
+                  ? <span className="inline-flex items-center gap-1"><Clock className="w-3.5 h-3.5 text-slate-400" />{expenseCreatedAt(e)}</span>
+                  : <span className="text-slate-300">—</span>}
+              </td>
               <td className="table-cell">
                 <div className="font-bold text-slate-700">{e.name}</div>
                 {e.description && <div className="text-[11px] text-slate-400 truncate max-w-[280px]" title={e.description}>{e.description}</div>}
@@ -130,7 +157,10 @@ export default function ModuleExpenses({ moduleKey }: { moduleKey: ModuleKey }) 
                     {e.chequeNumber ? ` · n° ${e.chequeNumber}` : ''}</>}
               </p>
               <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-100">
-                <span className="text-[11px] text-slate-400 flex items-center gap-1"><Calendar className="w-3 h-3" />{formatDate(e.date)}</span>
+                <span className="text-[11px] text-slate-400 flex items-center gap-2">
+                  <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{formatDate(e.date)}</span>
+                  {expenseCreatedAt(e) && <span className="flex items-center gap-1 tabular-nums"><Clock className="w-3 h-3" />{expenseCreatedAt(e)}</span>}
+                </span>
                 <RowActions>
                   {perm.modifier && <ActionBtn icon={Edit2} tone="amber" title="Modifier" onClick={() => setForm(e)} />}
                   {perm.supprimer && <ActionBtn icon={Trash2} tone="red" title="Supprimer" onClick={() => setToDelete(e)} />}
@@ -192,6 +222,12 @@ function ExpenseForm({ moduleKey, initial, cats, onClose }: { moduleKey: ModuleK
       accountId: paidCash ? coffer : f.accountId,
       paymentMode: paidCash ? 'Espèces' : (f.paymentMode && f.paymentMode !== 'Espèces' ? f.paymentMode : 'Virement'),
       chequeNumber: paidCash ? undefined : (f.chequeNumber || undefined),
+      // L'instant de la saisie ne bouge plus ensuite : une modification garde
+      // l'heure de création d'origine. Pour une dépense d'avant cette version,
+      // qui n'en a pas, on fige l'horodatage d'écriture qu'elle portait — la
+      // modification en cours s'apprête à l'écraser, et inventer « maintenant »
+      // ferait passer une vieille dépense pour une dépense du jour.
+      createdAt: initial?.createdAt || (isEdit ? (initial as any)?._upd : new Date().toISOString()),
     };
     if (isEdit) biz.update('expenses', exp); else biz.add('expenses', exp);
     // Le grand livre suit : une dépense payée par la banque débite son compte,

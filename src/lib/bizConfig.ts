@@ -585,6 +585,14 @@ export interface BizExpense {
   paymentMode?: string;
   /** N° de chèque / bordereau quand la dépense sort d'un compte bancaire. */
   chequeNumber?: string;
+  /**
+   * Instant EXACT de la saisie (ISO complet). `date` ne porte que le jour —
+   * l'écran des dépenses affiche en plus l'heure et la minute de création, et
+   * c'est ici qu'elles sont conservées. Absent sur les dépenses enregistrées
+   * avant cette version : l'affichage retombe alors sur l'horodatage
+   * d'écriture de la ligne.
+   */
+  createdAt?: string;
 }
 
 /** `true` quand une dépense de partie a réellement vidé le tiroir. */
