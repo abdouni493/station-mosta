@@ -84,6 +84,8 @@ export interface ProductMovement {
   canceled?: boolean;
   /** Le document complet, quand il y en a un à ouvrir. */
   doc: ProductDocument | null;
+  /** Le stock du produit JUSTE APRÈS ce mouvement. */
+  balance: number;
 }
 
 export interface ProductHistory {
@@ -258,6 +260,7 @@ export function computeProductHistory(st: ModuleState, product: BizProduct): Pro
         status: p.rest > 0 ? 'Crédit' : 'Payé',
         note: it.salePrice !== undefined ? `Prix de vente fixé à ${num(it.salePrice)} DA` : undefined,
         doc: purchaseDoc(p, product),
+        balance: 0,
       });
     });
   });
@@ -286,6 +289,7 @@ export function computeProductHistory(st: ModuleState, product: BizProduct): Pro
         canceled,
         note: canceled ? (s.returnReason || 'Vente annulée — marchandise revenue en stock') : undefined,
         doc: saleDoc(s, product),
+        balance: 0,
       });
     });
   });
@@ -311,6 +315,7 @@ export function computeProductHistory(st: ModuleState, product: BizProduct): Pro
         gain: total - unitCost * qty,
         status: r.status,
         doc: reparationDoc(r, product),
+        balance: 0,
       });
     });
   });
@@ -333,6 +338,7 @@ export function computeProductHistory(st: ModuleState, product: BizProduct): Pro
         gain: 0,
         note: `Ingrédient de « ${p.name} » — ${num(p.outputQuantity)} ${p.unit || ''} produits`.trim(),
         doc: null,
+        balance: 0,
       });
     });
   });
@@ -356,10 +362,24 @@ export function computeProductHistory(st: ModuleState, product: BizProduct): Pro
       canceled: !!d.recovered,
       note: d.notes,
       doc: null,
+      balance: 0,
     });
   });
 
   movements.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  /**
+   * Le stock après chaque mouvement : on part du stock d'aujourd'hui (le plus
+   * récent mouvement le laisse tel quel) et on remonte le temps en défaisant
+   * chaque mouvement. Un mouvement neutralisé (vente retournée, destruction
+   * récupérée) n'a rien changé au stock : il ne le fait donc pas bouger.
+   */
+  let running = num(product.currentQty);
+  movements.forEach(m => {
+    m.balance = running;
+    const delta = m.canceled ? 0 : (m.direction === 'in' ? m.qty : -m.qty);
+    running -= delta;
+  });
 
   // ── Totaux ──
   const purchases = movements.filter(m => m.kind === 'purchase');

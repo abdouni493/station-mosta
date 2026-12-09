@@ -322,8 +322,9 @@ export default function ProductHistoryModal({ product, state, settings, onClose 
                         {m.direction === 'in' ? '+' : '−'}{formatQty(m.qty)} {product.unit || ''}
                       </span>
                     </div>
-                    <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="grid grid-cols-4 gap-2 text-center">
                       {([
+                        ['Stock après', `${formatQty(m.balance)}${product.unit ? ` ${product.unit}` : ''}`, 'text-[#002d87]'],
                         ['P.U.', money(m.unitPrice), 'text-slate-600'],
                         ['Montant', money(m.total), m.canceled ? 'line-through text-slate-400' : 'text-[#002d87]'],
                         ['Gain', m.kind === 'sale' || m.kind === 'reparation' ? money(m.gain) : '—',
@@ -345,24 +346,19 @@ export default function ProductHistoryModal({ product, state, settings, onClose 
             <div className="hidden md:block">
             <Table head={<>
               <th className="table-head">Date &amp; heure</th>
-              <th className="table-head">Nature</th>
               <th className="table-head">Référence</th>
               <th className="table-head">Tiers</th>
               <th className="table-head text-right">Quantité</th>
+              <th className="table-head text-right">Stock après</th>
               <th className="table-head text-right">Prix unitaire</th>
               <th className="table-head text-right">Montant</th>
               <th className="table-head text-right">Gain</th>
               <th className="table-head text-center">Action</th>
             </>}>
               {rows.map(m => {
-                const Icon = KIND_ICON[m.kind];
                 return (
                   <tr key={m.id} className={cn('hover:bg-slate-50', m.canceled && 'opacity-60')}>
                     <td className="table-cell"><When date={m.date} /></td>
-                    <td className="table-cell">
-                      <Badge tone={KIND_TONE[m.kind]}><Icon className="w-3 h-3" /> {MOVEMENT_LABEL[m.kind]}</Badge>
-                      {m.status && <div className="text-[10px] text-slate-400 mt-0.5">{m.status}</div>}
-                    </td>
                     <td className="table-cell font-bold text-slate-700">{m.ref}</td>
                     <td className="table-cell text-slate-500">{m.party}</td>
                     <td className={cn('table-cell tabular-nums text-right font-bold',
@@ -372,6 +368,11 @@ export default function ProductHistoryModal({ product, state, settings, onClose 
                         {m.direction === 'in' ? '+' : '−'}{formatQty(m.qty)}
                         {product.unit ? <span className="text-[10px] text-slate-400 font-medium"> {product.unit}</span> : null}
                       </span>
+                    </td>
+                    <td className="table-cell tabular-nums text-right font-bold text-[#002d87] whitespace-nowrap"
+                      title="Stock du produit juste après ce mouvement">
+                      {formatQty(m.balance)}
+                      {product.unit ? <span className="text-[10px] text-slate-400 font-medium"> {product.unit}</span> : null}
                     </td>
                     <td className="table-cell tabular-nums text-right text-slate-500 whitespace-nowrap">{money(m.unitPrice)}</td>
                     <td className={cn('table-cell tabular-nums text-right font-black whitespace-nowrap', m.canceled && 'line-through text-slate-400')}>
