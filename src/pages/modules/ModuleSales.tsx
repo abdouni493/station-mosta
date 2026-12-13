@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Receipt, Wallet, TrendingUp, CircleDollarSign, User, ShoppingBag,
   Undo2, Repeat, Search, X, Printer, ArrowRightLeft, Clock,
@@ -23,6 +23,9 @@ import {
 } from '@/src/components/biz/Kit';
 import { PayDebtModal, PayDebtMeta, withPayment, seedPayments, printInvoice, stationFromSettings } from './_shared';
 
+/** Ventes affichées d'un coup ; « Voir plus » en ajoute autant. */
+const PAGE_SIZE = 100;
+
 export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
   const cfg = MODULES[moduleKey];
   const biz = useBiz(moduleKey);
@@ -43,13 +46,32 @@ export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
   const [returning, setReturning] = useState<BizSale | null>(null);
   const [exchanging, setExchanging] = useState<BizSale | null>(null);
 
+  // Index des clients : une recherche par vente au lieu d'un parcours complet.
+  const clientById = useMemo(() => new Map(clients.map(c => [c.id, c])), [clients]);
   const filtered = useMemo(() => {
-    return [...sales].filter(s => {
-      const client = clients.find(c => c.id === s.clientId);
+    return sales.filter(s => {
+      const client = s.clientId ? clientById.get(s.clientId) : undefined;
       const matchQ = matchesSearch(search, s.clientName, client?.phone, s.ref);
       return matchQ && inPeriod(s.date, period, from, to);
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [sales, clients, search, period, from, to]);
+  }, [sales, clientById, search, period, from, to]);
+
+  // Affichage par pages : 100 ventes, puis 100 de plus au défilement (ou au
+  // bouton). Afficher des milliers de lignes d'un coup gelait l'écran.
+  const [shown, setShown] = useState(PAGE_SIZE);
+  useEffect(() => { setShown(PAGE_SIZE); }, [search, period, from, to, view]);
+  const visible = useMemo(() => filtered.slice(0, shown), [filtered, shown]);
+  const hasMore = filtered.length > shown;
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = moreRef.current;
+    if (!el || !hasMore || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) setShown(n => n + PAGE_SIZE);
+    }, { rootMargin: '300px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, visible.length]);
 
   // Une vente retournée ou échangée n'est plus un chiffre d'affaires : la
   // marchandise est revenue. Elle reste dans la liste (avec son état) mais elle
@@ -132,7 +154,7 @@ export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
 
       {filtered.length === 0 ? <EmptyState icon={Receipt} title="Aucune vente" message="Les ventes du point de vente apparaîtront ici." /> : view === 'grid' ? (
         <CardGrid>
-          {filtered.map(s => (
+          {visible.map(s => (
             <GlassCard key={s.id}>
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0"><h3 className="font-black text-slate-800">{s.ref}</h3><p className="text-xs text-slate-400 flex items-center gap-1 mt-0.5"><User className="w-3 h-3" />{s.clientName}</p></div>
@@ -170,7 +192,7 @@ export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
           <th className="table-head">Total</th><th className="table-head">Payé</th><th className="table-head">Reste</th>
           <th className="table-head">État</th><th className="table-head text-right">Actions</th>
         </>}>
-          {filtered.map(s => (
+          {visible.map(s => (
             <tr key={s.id}>
               <td className="table-cell font-bold">{s.ref}</td><td className="table-cell">{s.clientName}</td>
               <td className="table-cell whitespace-nowrap">{formatDate(s.date)}</td>
@@ -193,6 +215,18 @@ export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
             </tr>
           ))}
         </Table>
+      )}
+
+      {hasMore && (
+        <div ref={moreRef} className="flex flex-col items-center gap-1 py-2">
+          <button
+            onClick={() => setShown(n => n + PAGE_SIZE)}
+            className="px-5 py-2 rounded-xl text-xs font-black uppercase tracking-wider text-white bg-[#003087] hover:bg-[#002470] transition-colors"
+          >
+            Voir plus
+          </button>
+          <p className="text-[11px] text-slate-400">{visible.length} sur {filtered.length} ventes affichées</p>
+        </div>
       )}
 
       {/* View */}
