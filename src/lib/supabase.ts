@@ -1,4 +1,4 @@
-import { backendReads, criticalReads } from './requestGate';
+import { backendReads, bizPartReads, bizReads, criticalReads } from './requestGate';
 /**
  * ─── SUPABASE CLIENT (live backend) ────────────────────────────────────────────
  * Real Supabase connection for the StationPro app. It keeps the EXACT same public
@@ -13,6 +13,7 @@ import { backendReads, criticalReads } from './requestGate';
 import { createClient } from '@supabase/supabase-js';
 import { compressImage, IMAGE_PRESETS, CompressOptions } from './imageCompress';
 import { perfEnabled, recordQuery } from './perf';
+import { errorMessage } from './errorMessage';
 
 // Connection — values come from Vite env when present, otherwise fall back to the
 // project this app is wired to. The anon key is public by design (RLS protects data).
@@ -137,6 +138,19 @@ const UPLOAD_TIMEOUT_MS = 60_000;
  * dépendent plus du tout de ce budget. Les ventes suivront le même chemin.
  */
 const BULK_STATE_TIMEOUT_MS = 45_000;
+/**
+ * Budget d'une TRANCHE de démarrage (`app_bootstrap_slice`) : jusqu'à 1,4 Mo
+ * de données d'historique. Le serveur la sert en 142–192 ms et l'annule
+ * lui-même au-delà de 8 s (`statement_timeout`) — une base saturée est donc
+ * toujours signalée vite. Ce qui reste, c'est le TRANSPORT : 1,4 Mo sur le
+ * lien lent d'une station prend couramment plus de huit secondes, et la
+ * tranche était abandonnée alors qu'elle arrivait. Chaque abandon retombait
+ * sur une trentaine de relectures table par table, ouvrait le disjoncteur de
+ * lecture, et le démarrage finissait sur « Erreur de chargement ». Elle passe
+ * en arrière-plan (l'application est déjà affichée) : l'attendre ne bloque
+ * personne.
+ */
+const BULK_READ_TIMEOUT_MS = 30_000;
 
 /**
  * RPC qui ne LISENT que : même budget, même déduplication et même rejouabilité
@@ -153,6 +167,33 @@ const READ_RPC = /\/rpc\/(get_my_role|app_bootstrap_phase[12]|app_bootstrap_slic
  * ne puisse plus bloquer la connexion.
  */
 const CRITICAL_READ_RPC = /\/rpc\/(get_my_role|app_bootstrap_phase1)$/;
+
+/** Les tranches volumineuses de la phase 2 (voir `BULK_READ_TIMEOUT_MS`). */
+const BULK_READ_RPC = /\/rpc\/app_bootstrap_slice$/;
+
+/**
+ * Les tables des PARTIES (Cafétéria, Lavage) : leur propre budget de lecture
+ * et leur propre disjoncteur (voir `bizReads`).
+ */
+const BIZ_TABLE = /\/rest\/v1\/biz_[a-z_]+$/;
+
+/** La ligne JSON partagée des parties. */
+const BIZ_STORE = /\/rest\/v1\/biz_store$/;
+
+/**
+ * La partie que lit SEULE une requête `biz_store`
+ * (`select=rev,cafeteria:state->cafeteria` → `cafeteria`) — elle passe alors
+ * par le disjoncteur de cette partie (voir `bizPartReads`). `null` pour tout le
+ * reste : coup d'œil à la révision, plusieurs parties, état complet.
+ */
+export function singlePartOf(url: string): string | null {
+  let select: string | null = null;
+  try { select = new URL(url, 'http://local.invalid').searchParams.get('select'); } catch { return null; }
+  if (!select) return null;
+  const parts = new Set<string>();
+  for (const m of select.matchAll(/state->>?([a-z_]+)/g)) parts.add(m[1]);
+  return parts.size === 1 ? [...parts][0] : null;
+}
 
 const isStorageRequest = (url: string) => url.includes('/storage/v1/');
 /** L'écriture (RPC) et la lecture de la grosse ligne JSON partagée. */
@@ -206,7 +247,8 @@ async function fetchWithRetry(
   const replayable = isRead || kind !== 'unsafe';
   const budget = isStorageRequest(url) ? UPLOAD_TIMEOUT_MS
     : isBulkStateRequest(url) ? BULK_STATE_TIMEOUT_MS
-      : isRead ? REQUEST_TIMEOUT_MS : WRITE_TIMEOUT_MS;
+      : BULK_READ_RPC.test(url.split('?')[0]) ? BULK_READ_TIMEOUT_MS
+        : isRead ? REQUEST_TIMEOUT_MS : WRITE_TIMEOUT_MS;
 
   let lastError: unknown;
 
@@ -320,9 +362,14 @@ export async function resilientFetch(input: RequestInfo | URL, init?: RequestIni
     if (url.includes('/rest/v1/') && (method === 'GET' || method === 'HEAD' || readRpc)) {
       const headers = [...new Headers(init?.headers).entries()].sort();
       const key = JSON.stringify([method, url, headers, init?.body]);
-      // Deux budgets séparés : le démarrage ne partage plus son disjoncteur
-      // avec les lectures de fond.
-      const gate = CRITICAL_READ_RPC.test(path) ? criticalReads : backendReads;
+      // Budgets séparés : le démarrage ne partage plus son disjoncteur avec
+      // les lectures de fond, ni les parties (Cafétéria, Lavage) avec le
+      // carburant — ni l'une avec l'autre pour leur lecture complète.
+      const part = BIZ_STORE.test(path) ? singlePartOf(url) : null;
+      const gate = CRITICAL_READ_RPC.test(path) ? criticalReads
+        : part ? bizPartReads(part)
+          : BIZ_TABLE.test(path) ? bizReads
+            : backendReads;
       const response = await gate.run(key, async () => {
         if (init?.signal?.aborted) throw init.signal.reason;
         const r = await fetchWithRetry(input, init, 0);
@@ -828,6 +875,86 @@ export async function loadBizStoreSnapshot(): Promise<BizStoreSnapshot | null> {
 
 export async function loadBizStore(): Promise<any | null> {
   return (await loadBizStoreSnapshot())?.state ?? null;
+}
+
+/** Colonne inexistante (ici : `rev`, migration 2026-08-06 non passée). */
+function isMissingColumn(error: { code?: string; message?: string } | null | undefined): boolean {
+  return !!error && (error.code === '42703' || /column .* does not exist/i.test(error.message || ''));
+}
+
+function revOf(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+/**
+ * Lit QUELQUES parties de l'état partagé — et seulement elles.
+ *
+ * `select=rev,cafeteria:state->cafeteria` : PostgREST extrait la branche côté
+ * serveur. La Cafétéria arrive en ~0,8 Mo au lieu des 6,2 Mo de la ligne
+ * entière, dont ~5,4 Mo de Lavage qu'un écran de Cafétéria n'affiche jamais.
+ * Une seule requête : toutes les parties demandées sont lues à la MÊME
+ * révision, ce qui permet de les enregistrer ensuite en delta.
+ *
+ * Trois issues bien distinctes — c'est ce qui empêche un écrasement aveugle :
+ *   • `ok`     — lu (`rev: null` seulement si la colonne `rev` n'existe pas) ;
+ *   • `absent` — la ligne n'existe pas encore (installation neuve) ;
+ *   • `error`  — lecture impossible : on ne sait RIEN, donc on n'écrit rien.
+ * L'ancienne lecture rendait `null` dans les trois cas.
+ */
+export async function loadBizStoreModules(
+  modules: readonly string[],
+): Promise<
+  | { status: 'ok'; rev: number | null; modules: Record<string, unknown> }
+  | { status: 'absent' }
+  | { status: 'error'; error: string }
+> {
+  const cols = modules.map(m => `${m}:state->${m}`).join(',');
+  const pick = (data: any) => {
+    const out: Record<string, unknown> = {};
+    for (const m of modules) out[m] = data?.[m] ?? null;
+    return out;
+  };
+  try {
+    const { data, error } = await supabase
+      .from('biz_store').select(`rev,${cols}`).eq('id', BIZ_STORE_ID).maybeSingle();
+    if (!error) {
+      if (!data) return { status: 'absent' };
+      return { status: 'ok', rev: revOf((data as any).rev), modules: pick(data) };
+    }
+    if (!isMissingColumn(error)) return { status: 'error', error: errorMessage(error) };
+    // Colonne `rev` absente (base non migrée) → relecture sans elle.
+    const fallback = await supabase
+      .from('biz_store').select(cols).eq('id', BIZ_STORE_ID).maybeSingle();
+    if (fallback.error) return { status: 'error', error: errorMessage(fallback.error) };
+    if (!fallback.data) return { status: 'absent' };
+    return { status: 'ok', rev: null, modules: pick(fallback.data) };
+  } catch (e) {
+    return { status: 'error', error: errorMessage(e) };
+  }
+}
+
+/**
+ * Révision courante, avec la même distinction `ok` / `absent` / `error` que
+ * `loadBizStoreModules` — quelques octets, la colonne `state` n'est pas lue.
+ */
+export async function peekBizStoreRevStatus(): Promise<
+  | { status: 'ok'; rev: number | null }
+  | { status: 'absent' }
+  | { status: 'error'; error: string }
+> {
+  try {
+    const { data, error } = await supabase
+      .from('biz_store').select('rev').eq('id', BIZ_STORE_ID).maybeSingle();
+    if (error) {
+      return isMissingColumn(error) ? { status: 'ok', rev: null } : { status: 'error', error: errorMessage(error) };
+    }
+    if (!data) return { status: 'absent' };
+    return { status: 'ok', rev: revOf((data as any).rev) };
+  } catch (e) {
+    return { status: 'error', error: errorMessage(e) };
+  }
 }
 
 /**

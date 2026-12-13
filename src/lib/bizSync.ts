@@ -200,6 +200,110 @@ export function mergeModuleState(base: SyncModuleState, incoming: SyncModuleStat
   return out as SyncModuleState;
 }
 
+/** Réglages de partie : une valeur, et l'horodatage qui la départage. */
+const SETTINGS: [string, string][] = [
+  ['posPinned', 'posPinnedUpd'],
+  ['avgCostEnabled', 'avgCostEnabledUpd'],
+  ['rappelConfig', 'rappelConfigUpd'],
+];
+
+/**
+ * Premier chargement d'une partie : ses réglages locaux qui n'ont PAS
+ * d'horodatage ne sont que des valeurs par défaut — le poste ne garde plus de
+ * copie complète de la partie d'une ouverture à l'autre. Quand le serveur n'en
+ * a pas non plus (réglage ancien, enregistré avant les horodatages),
+ * `mergeModuleState` donnerait l'égalité au local, et ses valeurs par défaut
+ * effaceraient le réglage du serveur (coût moyen désactivé, accès rapides du
+ * point de vente vidés) au premier envoi. Ici, c'est le serveur qui fait foi.
+ *
+ * Un réglage changé sur ce poste est horodaté : il reste départagé comme
+ * avant. Rien de changé : `merged` lui-même est rendu.
+ */
+export function adoptServerSettings(
+  merged: SyncModuleState,
+  local: SyncModuleState | null | undefined,
+  remote: SyncModuleState | null | undefined,
+): SyncModuleState {
+  if (!remote) return merged;
+  let out: any = null;
+  for (const [key, upd] of SETTINGS) {
+    if ((local as any)?.[upd] || (remote as any)[upd]) continue;
+    const value = key === 'posPinned' ? asArray((remote as any).posPinned) : (remote as any)[key];
+    const current = (merged as any)[key];
+    if (value === current) continue;
+    if (key === 'posPinned' && Array.isArray(current) && current.length === value.length
+      && current.every((x: unknown, i: number) => x === value[i])) continue;
+    if (!out) out = { ...merged };
+    out[key] = value;
+  }
+  return (out || merged) as SyncModuleState;
+}
+
+/**
+ * Réutilise tout ce que la fusion n'a PAS changé.
+ *
+ * `mergeModuleState` rend toujours un objet neuf, avec des tableaux neufs et
+ * retriés — même quand rien n'a bougé. Chaque relecture du serveur produisait
+ * donc un état « différent » : tout l'écran de la partie se recalculait
+ * (stocks, rapports, caisse…) pour un résultat identique, à chaque
+ * enregistrement de n'importe quel poste.
+ *
+ * Ici, une collection dont les lignes sont les MÊMES objets, dans le même
+ * ordre, reprend l'ancien tableau ; une partie sans aucun changement rend
+ * `base` lui-même. Les écrans ne se recalculent plus que pour ce qui a
+ * réellement changé, et un état inchangé ne provoque aucun rendu.
+ */
+export function shareUnchanged(base: SyncModuleState, merged: SyncModuleState): SyncModuleState {
+  if (base === merged) return base;
+  const out: any = { ...merged };
+  let same = true;
+  const keys = new Set([...Object.keys(base || {}), ...Object.keys(merged || {})]);
+  for (const key of keys) {
+    const a = (base as any)?.[key];
+    const b = (merged as any)?.[key];
+    if (a === b) continue;
+    if (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i])) {
+      out[key] = a;
+      continue;
+    }
+    // Une option absente vaut « désactivée » : `!!undefined === false`.
+    if (key === 'avgCostEnabled' && !!a === !!b) {
+      out[key] = a;
+      continue;
+    }
+    if (key === 'deletedIds' && sameRecord(a, b)) {
+      out[key] = a;
+      continue;
+    }
+    // Petits réglages (ordre des accès rapides, délais de rappel…) — jamais
+    // les collections : leurs lignes inchangées sont déjà les mêmes objets.
+    if (!COLLECTION_KEYS.has(key) && a && b && typeof a === 'object' && typeof b === 'object'
+      && Array.isArray(a) === Array.isArray(b)) {
+      try {
+        if (JSON.stringify(a) === JSON.stringify(b)) { out[key] = a; continue; }
+      } catch { /* non sérialisable : considéré comme changé */ }
+    }
+    same = false;
+  }
+  return same ? base : (out as SyncModuleState);
+}
+
+const COLLECTION_KEYS = new Set<string>(MERGE_COLLECTIONS as unknown as string[]);
+
+function sameRecord(a: unknown, b: unknown): boolean {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const ka = Object.keys(a as object);
+  const kb = Object.keys(b as object);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) if ((a as any)[k] !== (b as any)[k]) return false;
+  return true;
+}
+
+/** Fusion d'une partie qui réutilise tout ce qui n'a pas changé (voir `shareUnchanged`). */
+export function mergeModuleShared(base: SyncModuleState, incoming: SyncModuleState): SyncModuleState {
+  return shareUnchanged(base, mergeModuleState(base, incoming));
+}
+
 /** Fusionne deux états complets (toutes les parties). */
 export function mergeBizState(base: BizState, incoming: BizState | null | undefined): BizState {
   if (!incoming) return base;

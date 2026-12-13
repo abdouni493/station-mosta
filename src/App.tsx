@@ -18,6 +18,7 @@ import { FeedbackProvider } from "./store/FeedbackContext";
 
 // ─── Business modules (Cafétéria / Lavage & Vidange) ───────────────────────
 import { BizProvider } from "./store/BizContext";
+import { BizModuleGate, BizLoadingBadge } from "./components/BizModuleGate";
 import { MODULES, ModuleKey } from "./lib/bizConfig";
 
 
@@ -272,7 +273,8 @@ function ModuleRouteGuard({
 
   if (pending) return <></>;
   if (!allowed) return <Navigate to="/dashboard" replace />;
-  return element;
+  // La partie s'affiche quand elle est lue — jamais vide « en attendant ».
+  return <BizModuleGate moduleKey={moduleKey as ModuleKey}>{element}</BizModuleGate>;
 }
 
 // ─── Loading screen ───────────────────────────────────────────────────────────
@@ -464,7 +466,9 @@ function AuthGate() {
   // Authenticated — load app with Supabase-connected state
   return (
     <AppProvider key={auth.userId ?? 'session'}>
-      <BizProvider>
+      {/* Le rôle dit quelles parties ce poste lit : un employé de la Cafétéria
+          ne télécharge jamais le Lavage, un pompiste ne lit rien d'avance. */}
+      <BizProvider userRole={auth.userRole}>
         {/* Les retours clients sont chargés une seule fois pour toute
             l'application : la barre latérale en tire ses alertes, les trois
             écrans « Retours clients » y lisent leur liste. */}
@@ -492,6 +496,10 @@ function AppContent({
 }) {
   const { toasts, isLoading, isSyncing } = useAppState();
   const dispatch = useAppDispatch();
+  // La bannière d'échec et le badge de synchronisation occupent la même place :
+  // quand une lecture a échoué, c'est la bannière (avec « Réessayer ») qui parle.
+  const { failed: hydrationFailed, startupError } = useHydrationSummary();
+  const hydrationIssue = startupError || hydrationFailed.length > 0;
 
   // Set current user in global state and load profile (name + avatar)
   useEffect(() => {
@@ -578,9 +586,11 @@ function AppContent({
     <>
       {/* Show DB loading overlay while Supabase hydrates */}
       {isLoading && <DbLoader />}
-      {!isLoading && isSyncing && <SyncBadge />}
+      {!isLoading && isSyncing && !hydrationIssue && <SyncBadge />}
       {/* Erreurs de lecture par table — identifie précisément ce qui a échoué. */}
       {!isLoading && <HydrationErrorBanner />}
+      {/* Pages à cheval sur les deux parties : leurs chiffres arrivent. */}
+      {!isLoading && <BizLoadingBadge />}
 
       <ToastContainer
         toasts={toasts}

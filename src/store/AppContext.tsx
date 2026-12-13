@@ -24,6 +24,7 @@ import {
 } from '../lib/supabase';
 import type { RealtimeHealth } from '../lib/supabase';
 import { newId, degreesFromLiters } from '../lib/utils';
+import { errorMessage } from '../lib/errorMessage';
 
 // ─── Null-or-zero sanitizer ────────────────────────────────────────────────────
 // Converts empty-string or undefined to null so optional UUID / date FK columns
@@ -2285,6 +2286,180 @@ async function loadMagasinWorkersEnriched(): Promise<MagasinWorker[]> {
     return m;
   });
 }
+
+/** Lève l'erreur d'une lecture supabase-js, sinon rend ses lignes. */
+function rowsOrThrow<T = any>(r: { data: T[] | null; error: unknown }): T[] {
+  if (r.error) throw r.error;
+  return r.data ?? [];
+}
+
+/**
+ * Bons de livraison AVEC leurs photos, lignes et règlements — partagé par la
+ * relecture temps réel et la relecture d'un lot de démarrage en échec. Sans
+ * leurs `items`, une modification ou suppression ultérieure ne remettrait en
+ * cuve que la première ligne.
+ */
+async function loadDeliveryNotesEnriched(): Promise<Partial<AppState>> {
+  const [raw, photosData, paymentsData, itemsData] = await Promise.all([
+    db.getDeliveryNotes(),
+    supabase.from('delivery_note_photos').select('*').then(rowsOrThrow),
+    supabase.from('delivery_note_payments').select('*').then(rowsOrThrow),
+    supabase.from('delivery_note_items').select('*').then(rowsOrThrow),
+  ]);
+  const deliveryNotes = (raw as any[]).map(d => {
+    const m = mapDeliveryNote(d);
+    m.photos   = rowsWhere(photosData as any[], 'delivery_note_id', d.id).map(p => p.photo_url);
+    m.items    = rowsWhere(itemsData as any[], 'delivery_note_id', d.id).map(mapDeliveryNoteItem);
+    m.payments = rowsWhere(paymentsData as any[], 'delivery_note_id', d.id).map(p => ({ id: p.id, date: p.date, amount: +p.amount, mode: p.mode, receiptNumber: p.receipt_number, receiptPhoto: p.receipt_photo_url }));
+    return m;
+  });
+  return { deliveryNotes };
+}
+
+/** Achats AVEC leurs lignes et règlements (même raison que les bons). */
+async function loadPurchasesEnriched(): Promise<Partial<AppState>> {
+  const [data, items, pays] = await Promise.all([
+    supabase.from('purchases').select('*').order('created_at', { ascending: false }).limit(500).then(rowsOrThrow),
+    supabase.from('purchase_items').select('*').then(rowsOrThrow),
+    supabase.from('purchase_payments').select('*').then(rowsOrThrow),
+  ]);
+  return { purchases: buildPurchases(data as any[], items as any[], pays as any[]) };
+}
+
+/**
+ * ─── Les LOTS de la phase 2 ──────────────────────────────────────────────────
+ *
+ * Un lot = les tables qui ne valent rien l'une sans l'autre (une vente et ses
+ * articles, un bon et ses lignes, un employé et sa paie…). Au démarrage, un
+ * lot n'est appliqué que si TOUTES ses tables ont été lues : jamais de vente
+ * sans articles présentée comme complète.
+ *
+ * Avant, la phase 2 était UN `Promise.all` : la première table en échec
+ * (délai dépassé, disjoncteur de lecture ouvert) faisait tomber tout le lot de
+ * 33 tables, et l'écran annonçait « Erreur de chargement : Erreur inconnue.
+ * Rechargez la page. » Désormais un lot en échec est simplement RELU, seul et
+ * automatiquement ; le reste de l'application est déjà là.
+ */
+type Phase2Unit =
+  | 'brigades' | 'treasury' | 'brigadeAccountings' | 'decalageAlerts' | 'tpe'
+  | 'fuelSales' | 'shopSales' | 'deliveryNotes' | 'purchases' | 'expenses'
+  | 'inventories' | 'dailyReports' | 'payroll' | 'suppliers' | 'clients'
+  | 'fuelInvoices' | 'fuelReceipts';
+
+/** Ressources de chargement (statuts à l'écran) couvertes par chaque lot. */
+const PHASE2_UNIT_TABLES: Record<Phase2Unit, readonly string[]> = {
+  brigades: ['Brigades', 'Brigade Assignments'],
+  treasury: ['Bank Accounts', 'Treasury'],
+  brigadeAccountings: ['Brigade Accountings'],
+  decalageAlerts: ['Brigade Décalage Alerts'],
+  tpe: ['TPE Transactions'],
+  fuelSales: ['Fuel Sales'],
+  shopSales: ['Shop Sales', 'Shop Sale Items'],
+  deliveryNotes: ['Delivery Notes', 'DN Photos', 'Delivery Note Items', 'DN Payments'],
+  purchases: ['Purchases', 'Purchase Items', 'Purchase Payments'],
+  expenses: ['Expenses'],
+  inventories: ['Inventories'],
+  dailyReports: ['Daily Reports'],
+  payroll: ['Worker Acomptes', 'Worker Absences', 'Payment Records', 'Décalage History'],
+  suppliers: ['Supplier Appointments', 'Supplier Debt Payments'],
+  clients: ['Client Appointments', 'Client Transactions'],
+  fuelInvoices: ['Fuel Invoices', 'Fuel Invoice BLs'],
+  fuelReceipts: ['Fuel Receipts', 'Fuel Receipt Invoices'],
+};
+
+/**
+ * Relecture COMPLÈTE d'un lot, parents compris — même résultat que le mapping
+ * de la phase 2. Les parents sont relus eux aussi : un lot relu une minute
+ * plus tard ne doit pas recoller des sous-lignes fraîches sur des employés ou
+ * des clients figés au démarrage.
+ */
+const PHASE2_UNIT_LOADERS: Record<Phase2Unit, () => Promise<Partial<AppState>>> = {
+  brigades: async () => {
+    const [raw, assignRaw] = await Promise.all([
+      db.getBrigades(),
+      supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id').then(rowsOrThrow),
+    ]);
+    return {
+      brigades: (raw as any[]).map(b => {
+        const m = mapBrigade(b);
+        m.pompisteIds = rowsWhere(assignRaw as any[], 'brigade_id', b.id).map(a => a.pompiste_id);
+        return m;
+      }),
+    };
+  },
+  treasury: async () => {
+    const [txRaw, banksRaw] = await Promise.all([db.getTreasuryTransactions(), db.getBankAccounts()]);
+    const treasuryTransactions = (txRaw as any[]).map(mapTreasuryTx);
+    return {
+      treasuryTransactions,
+      bankAccounts: (banksRaw as any[]).map(mapBankAccount)
+        .map(b => ({ ...b, balance: bankBalanceOf(b, treasuryTransactions) })),
+    };
+  },
+  brigadeAccountings: async () => ({ brigadeAccountings: await loadBrigadeAccountingsWithJustifications() }),
+  decalageAlerts: async () => ({
+    brigadeDecalageAlerts: (await supabase.from('brigade_decalage_alerts').select('*')
+      .order('created_at', { ascending: false }).limit(200).then(rowsOrThrow)).map(mapBrigadeDecalageAlert),
+  }),
+  tpe: async () => ({
+    tpeTransactions: (await supabase.from('tpe_transactions').select('*')
+      .order('date', { ascending: false }).then(rowsOrThrow)).map(mapTpeTransaction),
+  }),
+  fuelSales: async () => ({ fuelSales: ((await dbSelectAll<any>('fuel_sales')) as any[]).map(mapFuelSale) }),
+  shopSales: async () => ({ shopSales: await loadShopSalesEnriched() }),
+  deliveryNotes: loadDeliveryNotesEnriched,
+  purchases: loadPurchasesEnriched,
+  expenses: async () => ({ expenses: ((await db.getExpenses()) as any[]).map(mapExpense) }),
+  inventories: async () => ({ inventories: ((await db.getInventories()) as any[]).map(mapInventory) }),
+  dailyReports: async () => ({ dailyReports: ((await db.getDailyReports()) as any[]).map(mapDailyReport) }),
+  payroll: async () => {
+    const [pompistes, brigadeChefs, gerants, magasinWorkers] = await Promise.all([
+      loadPompistesEnriched(), loadBrigadeChefsEnriched(), loadGerantsEnriched(), loadMagasinWorkersEnriched(),
+    ]);
+    return { pompistes, brigadeChefs, gerants, magasinWorkers };
+  },
+  suppliers: async () => ({ suppliers: await loadSuppliersEnriched() }),
+  clients: async () => ({ clients: await loadClientsEnriched() }),
+  fuelInvoices: async () => {
+    const [rows, bls] = await Promise.all([
+      supabase.from('fuel_invoices').select('*').order('created_at', { ascending: false }).limit(500).then(rowsOrThrow),
+      supabase.from('fuel_invoice_bls').select('*').then(rowsOrThrow),
+    ]);
+    return {
+      fuelInvoices: (rows as any[]).map(r => {
+        const m = mapFuelInvoice(r);
+        m.deliveryNoteIds = rowsWhere(bls as any[], 'invoice_id', r.id).map(b => b.delivery_note_id);
+        return m;
+      }),
+    };
+  },
+  fuelReceipts: async () => {
+    const [rows, links] = await Promise.all([
+      supabase.from('fuel_receipts').select('*').order('created_at', { ascending: false }).limit(500).then(rowsOrThrow),
+      supabase.from('fuel_receipt_invoices').select('*').then(rowsOrThrow),
+    ]);
+    return {
+      fuelReceipts: (rows as any[]).map(r => {
+        const m = mapFuelReceipt(r);
+        m.invoiceIds = rowsWhere(links as any[], 'receipt_id', r.id).map(b => b.invoice_id);
+        return m;
+      }),
+    };
+  },
+};
+
+/** Lots sans lesquels on ne peut pas créer de brigade (voir `isSyncing`). */
+const HISTORY_UNITS: readonly Phase2Unit[] = ['brigades', 'brigadeAccountings'];
+
+/** Délais des relectures automatiques d'un lot en échec (après le disjoncteur de 30 s). */
+const UNIT_RETRY_DELAYS_MS = [35_000, 60_000, 120_000, 240_000, 300_000];
+const MAX_UNIT_RETRIES = 12;
+/** Nouveaux essais automatiques du démarrage complet quand la phase 1 échoue. */
+const PHASE1_AUTO_RETRY_DELAYS_MS = [20_000, 45_000, 90_000];
+
+/** Marque d'une lecture de démarrage qui a échoué (jamais confondue avec `[]`). */
+const LOAD_FAILED: unique symbol = Symbol('load-failed');
+
 function mapBrigadeDecalageAlert(r: any): BrigadeDecalageAlert {
   return {
     id: r.id, brigadeId: r.brigade_id, brigadeDate: r.brigade_date,
@@ -3518,11 +3693,21 @@ export const AppProvider = ({ children }: AppProviderProps) => {
   }, []);
 
   const [retryVersion, setRetryVersion] = useState(0);
+  /**
+   * Relecture des SEULS lots de la phase 2 en échec, posée par l'hydratation
+   * quand la phase 1 a abouti. Le bouton « Réessayer » passe par elle : il
+   * n'y a aucune raison de tout recharger — et de réafficher l'écran de
+   * chargement — parce qu'une table de fond n'a pas répondu.
+   */
+  const retryFailedUnitsRef = useRef<(() => boolean) | null>(null);
+  /** Nouveaux essais automatiques consécutifs après un échec de la phase 1. */
+  const phase1AutoRetries = useRef(0);
   useEffect(() => {
     let nextRetry = 0;
     const retry = () => {
       if (isHydrating.current || Date.now() < nextRetry) return;
       nextRetry = Date.now() + 30_000;
+      if (retryFailedUnitsRef.current?.()) return;
       hydratedForUser.current = null;
       setRetryVersion(v => v + 1);
     };
@@ -3555,6 +3740,72 @@ export const AppProvider = ({ children }: AppProviderProps) => {
 
     if (hydratedForUser.current === sessionUserId) return;
     hydratedForUser.current = sessionUserId;
+
+    // ── Lots de la phase 2 restés en échec : relus seuls, automatiquement ──
+    const pendingUnits = new Set<Phase2Unit>();
+    const retryTimers: ReturnType<typeof setTimeout>[] = [];
+    let unitRetryRunning = false;
+    let unitRetryAttempt = 0;
+
+    /**
+     * Relit un lot SANS écraser des écritures encore en route — même règle que
+     * la relecture temps réel (`freshSlice`) : on attend que la file
+     * d'écriture soit vide, et une écriture mise en file pendant la lecture
+     * rend la lecture caduque.
+     */
+    const freshUnit = async (unit: Phase2Unit): Promise<Partial<AppState> | null> => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await whenWritesIdle();
+        const generation = writeGeneration;
+        const payload = await PHASE2_UNIT_LOADERS[unit]();
+        if (cancelled) return null;
+        if (pendingWrites === 0 && generation === writeGeneration) return payload;
+      }
+      return null;
+    };
+
+    const scheduleUnitRetry = () => {
+      if (cancelled || !pendingUnits.size || unitRetryAttempt >= MAX_UNIT_RETRIES) return;
+      const delay = UNIT_RETRY_DELAYS_MS[Math.min(unitRetryAttempt, UNIT_RETRY_DELAYS_MS.length - 1)];
+      unitRetryAttempt++;
+      retryTimers.push(setTimeout(() => { void runUnitRetry(); }, delay));
+    };
+
+    async function runUnitRetry(): Promise<void> {
+      if (cancelled || unitRetryRunning || !pendingUnits.size) return;
+      unitRetryRunning = true;
+      const units = [...pendingUnits];
+      try {
+        const results = await Promise.allSettled(units.map(freshUnit));
+        if (cancelled) return;
+        const payload: Partial<AppState> = {};
+        const statuses: HydrationStatus = {};
+        const at = Date.now();
+        results.forEach((outcome, i) => {
+          const unit = units[i];
+          if (outcome.status === 'fulfilled' && outcome.value) {
+            Object.assign(payload, outcome.value);
+            pendingUnits.delete(unit);
+            for (const name of PHASE2_UNIT_TABLES[unit]) statuses[name] = { state: 'ready', at };
+          } else {
+            const error = outcome.status === 'rejected'
+              ? errorMessage(outcome.reason)
+              : 'Écritures en cours — nouvelle lecture sous peu';
+            if (outcome.status === 'rejected') console.warn(`[hydrate] Relecture du lot « ${unit} » en échec :`, outcome.reason);
+            for (const name of PHASE2_UNIT_TABLES[unit]) statuses[name] = { state: 'error', error, at };
+          }
+        });
+        // L'historique des brigades est complet : la création redevient possible.
+        if (!HISTORY_UNITS.some(u => pendingUnits.has(u))) payload.isSyncing = false;
+        if (!pendingUnits.size) statuses.__phase2 = { state: 'ready', at };
+        dispatch({ type: 'HYDRATE', payload });
+        dispatch({ type: 'SET_HYDRATION_STATUS', payload: statuses });
+        if (!pendingUnits.size) console.log('[hydrate] Phase 2 complétée par relecture');
+      } finally {
+        unitRetryRunning = false;
+      }
+      if (pendingUnits.size) scheduleUnitRetry();
+    }
 
     async function hydrate() {
       dispatch({ type: 'SET_LOADING', payload: true });
@@ -3710,7 +3961,9 @@ export const AppProvider = ({ children }: AppProviderProps) => {
             if (!cancelled) {
               dispatch({
                 type: 'SET_HYDRATION_STATUS',
-                payload: { [name]: { state: 'error', error: err instanceof Error ? err.message : String(err), at: Date.now() } },
+                // `errorMessage`, pas `String(err)` : une erreur supabase-js est
+                // un OBJET, qui s'affichait « [object Object] ».
+                payload: { [name]: { state: 'error', error: errorMessage(err), at: Date.now() } },
               });
             }
             throw err;
@@ -3736,31 +3989,69 @@ export const AppProvider = ({ children }: AppProviderProps) => {
           return safeQ(name, fn);
         };
 
+        // ── Chaque lecture est RÉGLÉE : une table en échec ne fait plus tout tomber ──
+        // Avant, un seul `Promise.all` : la première table en échec (délai
+        // dépassé, disjoncteur de lecture ouvert) faisait rejeter le lot
+        // entier, RIEN de la phase 2 n'était appliqué, et l'écran annonçait
+        // « Erreur de chargement : Erreur inconnue. Rechargez la page. »
+        // Chaque lecture rend désormais sa donnée ou `LOAD_FAILED` ; un lot
+        // n'est appliqué que si TOUTES ses tables sont là — jamais de liste
+        // vide « réussie » — et les lots en échec sont relus seuls,
+        // automatiquement (voir `runUnitRetry`).
+        const settle = <T,>(p: Promise<T>): Promise<T | typeof LOAD_FAILED> =>
+          p.catch(() => LOAD_FAILED as typeof LOAD_FAILED);
+        const failedUnits = new Set<Phase2Unit>();
+        /** Le lot si toutes ses lectures ont abouti ; sinon `null`, et il sera relu. */
+        const takeUnit = (unit: Phase2Unit, raws: unknown[], build: () => Partial<AppState>): Partial<AppState> | null => {
+          if (raws.some(r => r === LOAD_FAILED)) { failedUnits.add(unit); return null; }
+          try {
+            return build();
+          } catch (err) {
+            // Une ligne illisible ne doit pas emporter le reste du démarrage.
+            console.error(`[hydrate] Phase 2 – lot « ${unit} » illisible :`, err);
+            failedUnits.add(unit);
+            const at = Date.now();
+            dispatch({
+              type: 'SET_HYDRATION_STATUS',
+              payload: Object.fromEntries(PHASE2_UNIT_TABLES[unit].map(n => [n, { state: 'error' as const, error: errorMessage(err), at }])),
+            });
+            return null;
+          }
+        };
+
         // L'historique des brigades et la trésorerie arrivent en premier : ce
         // sont eux que le tableau de bord et les caisses affichent d'abord.
         const historyP = Promise.all([
-          q('Brigades', 'brigades', () => db.getBrigades()),
-          q('Brigade Assignments', 'brigade_pompiste_assignments', async () => {
+          settle(q('Brigades', 'brigades', () => db.getBrigades())),
+          settle(q('Brigade Assignments', 'brigade_pompiste_assignments', async () => {
             const { data, error } = await supabase.from('brigade_pompiste_assignments').select('brigade_id, pompiste_id');
             if (error) throw error; return data ?? [];
-          }),
-          q('Bank Accounts', 'bank_accounts', () => db.getBankAccounts()),
-          q('Treasury', 'treasury_transactions', () => db.getTreasuryTransactions()),
+          })),
+          settle(q('Bank Accounts', 'bank_accounts', () => db.getBankAccounts())),
+          settle(q('Treasury', 'treasury_transactions', () => db.getTreasuryTransactions())),
         ]).then(([brigadesRaw, brigadeAssignmentsRaw, bankAccountsRaw, treasuryRaw]) => {
           if (cancelled) return;
-          const assignByBrigade = groupBy(brigadeAssignmentsRaw as any[], a => a.brigade_id);
-          const brigades = (brigadesRaw as any[]).map(b => {
-            const m = mapBrigade(b);
-            m.pompisteIds = (assignByBrigade.get(b.id) || EMPTY).map(a => a.pompiste_id);
-            return m;
+          const brigadesPart = takeUnit('brigades', [brigadesRaw, brigadeAssignmentsRaw], () => {
+            const assignByBrigade = groupBy(brigadeAssignmentsRaw as any[], a => a.brigade_id);
+            return {
+              brigades: (brigadesRaw as any[]).map(b => {
+                const m = mapBrigade(b);
+                m.pompisteIds = (assignByBrigade.get(b.id) || EMPTY).map(a => a.pompiste_id);
+                return m;
+              }),
+            };
           });
-          const treasuryTransactions = (treasuryRaw as any[]).map(mapTreasuryTx);
-          // Bank balances are derived from the ledger so a card can never drift
-          // from its own history.
-          const bankAccounts = (bankAccountsRaw as any[])
-            .map(mapBankAccount)
-            .map(b => ({ ...b, balance: bankBalanceOf(b, treasuryTransactions) }));
-          dispatch({ type: 'HYDRATE', payload: { brigades, treasuryTransactions, bankAccounts } });
+          const treasuryPart = takeUnit('treasury', [bankAccountsRaw, treasuryRaw], () => {
+            const treasuryTransactions = (treasuryRaw as any[]).map(mapTreasuryTx);
+            // Bank balances are derived from the ledger so a card can never drift
+            // from its own history.
+            const bankAccounts = (bankAccountsRaw as any[])
+              .map(mapBankAccount)
+              .map(b => ({ ...b, balance: bankBalanceOf(b, treasuryTransactions) }));
+            return { treasuryTransactions, bankAccounts };
+          });
+          const payload = { ...brigadesPart, ...treasuryPart };
+          if (Object.keys(payload).length) dispatch({ type: 'HYDRATE', payload });
         });
 
         void historyP.catch(() => {}); // observed now; awaited below before applying data
@@ -3777,7 +4068,7 @@ export const AppProvider = ({ children }: AppProviderProps) => {
           clientApptRaw, clientTxRaw,
           dnItemsRaw,
           fuelInvoicesRaw, fuelInvoiceBlsRaw, fuelReceiptsRaw, fuelReceiptInvoicesRaw,
-        ] = await Promise.all([
+        ] = await Promise.all(([
           // Ces quatre lectures attendaient chacune la précédente, APRÈS tout le
           // reste : elles partent maintenant avec les autres.
           q('Décalage History', 'pompiste_decalage_history', async () => {
@@ -3885,172 +4176,220 @@ export const AppProvider = ({ children }: AppProviderProps) => {
             const { data, error } = await supabase.from('fuel_receipt_invoices').select('*');
             if (error) throw error; return data ?? [];
           }),
-        ]);
+        ] as Promise<any>[]).map(p => settle(p)));
 
 
         if (cancelled) return;
 
-        // ── Map Phase 2 data ──────────────────────────────────────────────
-
-        const fuelSales = (fuelSalesRaw as any[]).map(mapFuelSale);
-
+        // ── Map Phase 2 data — lot par lot ────────────────────────────────
         // Un index par clé pour chaque fusion parent/enfant — voir `groupBy`.
-        const shopItemsBySale   = groupBy(shopItemsRaw as any[], i => i.sale_id);
-        const dnPhotosByNote    = groupBy(dnPhotosRaw as any[], p => p.delivery_note_id);
-        const dnItemsByNote     = groupBy(dnItemsRaw as any[], i => i.delivery_note_id);
-        const dnPaymentsByNote  = groupBy(dnPaymentsRaw as any[], p => p.delivery_note_id);
-        const blsByInvoice      = groupBy(fuelInvoiceBlsRaw as any[], b => b.invoice_id);
-        const invoicesByReceipt = groupBy(fuelReceiptInvoicesRaw as any[], b => b.receipt_id);
-        const workerKey = (r: any) => `${r.worker_type}|${r.worker_id}`;
-        const acomptesByWorker  = groupBy(acomptesRaw as any[], workerKey);
-        const absencesByWorker  = groupBy(absencesRaw as any[], workerKey);
-        const paymentsByWorker  = groupBy(paymentRecordsRaw as any[], workerKey);
-        const decalageByPompiste = groupBy(decalageHistoryRaw as any[], d => d.pompiste_id);
-        const chefAssignByChef2 = groupBy(chefAssignmentsRaw as any[], a => a.chef_id);
-        const supplierApptBy    = groupBy(supplierApptRaw as any[], a => a.supplier_id);
-        const supplierDebtBy    = groupBy(supplierDebtRaw as any[], p => p.supplier_id);
-        const clientApptBy      = groupBy(clientApptRaw as any[], a => a.client_id);
-        const clientTxBy        = groupBy(clientTxRaw as any[], t => t.client_id);
         const of = (m: Map<unknown, any[]>, k: unknown) => m.get(k) || EMPTY;
+        const phase2Payload: Partial<AppState> = Object.assign({},
+          takeUnit('fuelSales', [fuelSalesRaw], () => ({ fuelSales: (fuelSalesRaw as any[]).map(mapFuelSale) })),
 
-        const shopSales = (shopSalesRaw as any[]).map(s => {
-          const m = mapShopSale(s);
-          m.items = of(shopItemsBySale, s.id).map(i => ({ productId: i.product_id, productName: i.product_name, quantity: +i.quantity, price: +i.price, tva: +(i.tva ?? 0) }));
-          return m;
-        });
+          takeUnit('shopSales', [shopSalesRaw, shopItemsRaw], () => {
+            const shopItemsBySale = groupBy(shopItemsRaw as any[], i => i.sale_id);
+            return {
+              shopSales: (shopSalesRaw as any[]).map(s => {
+                const m = mapShopSale(s);
+                m.items = of(shopItemsBySale, s.id).map(i => ({ productId: i.product_id, productName: i.product_name, quantity: +i.quantity, price: +i.price, tva: +(i.tva ?? 0) }));
+                return m;
+              }),
+            };
+          }),
 
-        const deliveryNotes = (deliveryNotesRaw as any[]).map(d => {
-          const m = mapDeliveryNote(d);
-          m.photos   = of(dnPhotosByNote, d.id).map(p => p.photo_url);
-          m.items    = of(dnItemsByNote, d.id).map(mapDeliveryNoteItem);
-          m.payments = of(dnPaymentsByNote, d.id).map(p => ({ id: p.id, date: p.date, amount: +p.amount, mode: p.mode, receiptNumber: p.receipt_number, receiptPhoto: p.receipt_photo_url }));
-          return m;
-        });
+          takeUnit('deliveryNotes', [deliveryNotesRaw, dnPhotosRaw, dnItemsRaw, dnPaymentsRaw], () => {
+            const dnPhotosByNote   = groupBy(dnPhotosRaw as any[], p => p.delivery_note_id);
+            const dnItemsByNote    = groupBy(dnItemsRaw as any[], i => i.delivery_note_id);
+            const dnPaymentsByNote = groupBy(dnPaymentsRaw as any[], p => p.delivery_note_id);
+            return {
+              deliveryNotes: (deliveryNotesRaw as any[]).map(d => {
+                const m = mapDeliveryNote(d);
+                m.photos   = of(dnPhotosByNote, d.id).map(p => p.photo_url);
+                m.items    = of(dnItemsByNote, d.id).map(mapDeliveryNoteItem);
+                m.payments = of(dnPaymentsByNote, d.id).map(p => ({ id: p.id, date: p.date, amount: +p.amount, mode: p.mode, receiptNumber: p.receipt_number, receiptPhoto: p.receipt_photo_url }));
+                return m;
+              }),
+            };
+          }),
 
-        const fuelInvoices = (fuelInvoicesRaw as any[]).map(r => {
-          const m = mapFuelInvoice(r);
-          m.deliveryNoteIds = of(blsByInvoice, r.id).map(b => b.delivery_note_id);
-          return m;
-        });
-        const fuelReceipts = (fuelReceiptsRaw as any[]).map(r => {
-          const m = mapFuelReceipt(r);
-          m.invoiceIds = of(invoicesByReceipt, r.id).map(b => b.invoice_id);
-          return m;
-        });
+          takeUnit('fuelInvoices', [fuelInvoicesRaw, fuelInvoiceBlsRaw], () => {
+            const blsByInvoice = groupBy(fuelInvoiceBlsRaw as any[], b => b.invoice_id);
+            return {
+              fuelInvoices: (fuelInvoicesRaw as any[]).map(r => {
+                const m = mapFuelInvoice(r);
+                m.deliveryNoteIds = of(blsByInvoice, r.id).map(b => b.delivery_note_id);
+                return m;
+              }),
+            };
+          }),
 
-        const purchases = buildPurchases(
-          purchasesRaw as any[], purchaseItemsRaw as any[], purchasePaymentsRaw as any[]);
+          takeUnit('fuelReceipts', [fuelReceiptsRaw, fuelReceiptInvoicesRaw], () => {
+            const invoicesByReceipt = groupBy(fuelReceiptInvoicesRaw as any[], b => b.receipt_id);
+            return {
+              fuelReceipts: (fuelReceiptsRaw as any[]).map(r => {
+                const m = mapFuelReceipt(r);
+                m.invoiceIds = of(invoicesByReceipt, r.id).map(b => b.invoice_id);
+                return m;
+              }),
+            };
+          }),
 
-        const expenses     = (expensesRaw     as any[]).map(mapExpense);
-        const inventories  = (inventoriesRaw  as any[]).map(mapInventory);
-        const dailyReports = (dailyReportsRaw as any[]).map(mapDailyReport);
+          takeUnit('purchases', [purchasesRaw, purchaseItemsRaw, purchasePaymentsRaw], () => ({
+            purchases: buildPurchases(purchasesRaw as any[], purchaseItemsRaw as any[], purchasePaymentsRaw as any[]),
+          })),
+          takeUnit('expenses', [expensesRaw], () => ({ expenses: (expensesRaw as any[]).map(mapExpense) })),
+          takeUnit('inventories', [inventoriesRaw], () => ({ inventories: (inventoriesRaw as any[]).map(mapInventory) })),
+          takeUnit('dailyReports', [dailyReportsRaw], () => ({ dailyReports: (dailyReportsRaw as any[]).map(mapDailyReport) })),
 
+          // Paie : acomptes, absences, salaires et décalages de chaque employé.
+          takeUnit('payroll', [acomptesRaw, absencesRaw, paymentRecordsRaw, decalageHistoryRaw], () => {
+            const workerKey = (r: any) => `${r.worker_type}|${r.worker_id}`;
+            const acomptesByWorker   = groupBy(acomptesRaw as any[], workerKey);
+            const absencesByWorker   = groupBy(absencesRaw as any[], workerKey);
+            const paymentsByWorker   = groupBy(paymentRecordsRaw as any[], workerKey);
+            const decalageByPompiste = groupBy(decalageHistoryRaw as any[], d => d.pompiste_id);
+            const chefAssignByChef2  = groupBy(chefAssignmentsRaw as any[], a => a.chef_id);
 
-        const pompistesWithPayroll = (pompistesRaw as any[]).map(p => {
-          const m = mapPompiste(p);
-          m.acomptes      = of(acomptesByWorker, 'pompiste|' + p.id).map(mapAcompte);
-          m.absences      = of(absencesByWorker, 'pompiste|' + p.id).map(mapAbsence);
-          m.paymentRecord = of(paymentsByWorker, 'pompiste|' + p.id).map(mapPaymentRecord);
-          m.decalageHistory = of(decalageByPompiste, p.id)
-            .map(d => ({
-              brigadeId: d.brigade_id,
-              date: d.date,
-              amount: +d.amount,
-              type: d.type as 'BONUS' | 'RETENUE',
-            }));
-          return m;
-        });
+            const pompistes = (pompistesRaw as any[]).map(p => {
+              const m = mapPompiste(p);
+              m.acomptes      = of(acomptesByWorker, 'pompiste|' + p.id).map(mapAcompte);
+              m.absences      = of(absencesByWorker, 'pompiste|' + p.id).map(mapAbsence);
+              m.paymentRecord = of(paymentsByWorker, 'pompiste|' + p.id).map(mapPaymentRecord);
+              m.decalageHistory = of(decalageByPompiste, p.id)
+                .map(d => ({
+                  brigadeId: d.brigade_id,
+                  date: d.date,
+                  amount: +d.amount,
+                  type: d.type as 'BONUS' | 'RETENUE',
+                }));
+              return m;
+            });
 
-        const brigadeChefWithPayroll = (chefsRaw as any[]).map(c => {
-          const m = mapBrigadeChef(c);
-          m.pompisteIds   = of(chefAssignByChef2, c.id).map(a => a.pompiste_id);
-          m.acomptes      = of(acomptesByWorker, 'chef_brigade|' + c.id).map(mapAcompte);
-          m.absences      = of(absencesByWorker, 'chef_brigade|' + c.id).map(mapAbsence);
-          m.paymentRecord = of(paymentsByWorker, 'chef_brigade|' + c.id).map(mapPaymentRecord);
-          return m;
-        });
+            const brigadeChefs = (chefsRaw as any[]).map(c => {
+              const m = mapBrigadeChef(c);
+              m.pompisteIds   = of(chefAssignByChef2, c.id).map(a => a.pompiste_id);
+              m.acomptes      = of(acomptesByWorker, 'chef_brigade|' + c.id).map(mapAcompte);
+              m.absences      = of(absencesByWorker, 'chef_brigade|' + c.id).map(mapAbsence);
+              m.paymentRecord = of(paymentsByWorker, 'chef_brigade|' + c.id).map(mapPaymentRecord);
+              return m;
+            });
 
-        const gerantsWithPayroll = (gerantsRaw as any[]).map(g => {
-          const m = mapGerant(g);
-          m.acomptes      = of(acomptesByWorker, 'gerant|' + g.id).map(mapAcompte);
-          m.absences      = of(absencesByWorker, 'gerant|' + g.id).map(mapAbsence);
-          m.paymentRecord = of(paymentsByWorker, 'gerant|' + g.id).map(mapPaymentRecord);
-          return m;
-        });
+            const gerants = (gerantsRaw as any[]).map(g => {
+              const m = mapGerant(g);
+              m.acomptes      = of(acomptesByWorker, 'gerant|' + g.id).map(mapAcompte);
+              m.absences      = of(absencesByWorker, 'gerant|' + g.id).map(mapAbsence);
+              m.paymentRecord = of(paymentsByWorker, 'gerant|' + g.id).map(mapPaymentRecord);
+              return m;
+            });
 
-        const magasinWithPayroll = (magasinRaw as any[]).map(m2 => {
-          const m = mapMagasinWorker(m2);
-          m.acomptes      = of(acomptesByWorker, 'magasin|' + m2.id).map(mapAcompte);
-          m.absences      = of(absencesByWorker, 'magasin|' + m2.id).map(mapAbsence);
-          m.paymentRecord = of(paymentsByWorker, 'magasin|' + m2.id).map(mapPaymentRecord);
-          return m;
-        });
+            const magasinWorkers = (magasinRaw as any[]).map(m2 => {
+              const m = mapMagasinWorker(m2);
+              m.acomptes      = of(acomptesByWorker, 'magasin|' + m2.id).map(mapAcompte);
+              m.absences      = of(absencesByWorker, 'magasin|' + m2.id).map(mapAbsence);
+              m.paymentRecord = of(paymentsByWorker, 'magasin|' + m2.id).map(mapPaymentRecord);
+              return m;
+            });
 
-        // Merge supplier sub-records
-        const suppliersWithSub = (suppliersRaw as any[]).map(s => {
-          const m = mapSupplier(s);
-          m.appointments = of(supplierApptBy, s.id).map(a => ({ id: a.id, purchaseId: a.purchase_id, date: a.date, amount: +a.amount, notes: a.notes, isPaid: a.is_paid }));
-          m.debtPayments = of(supplierDebtBy, s.id).map(p => ({ id: p.id, purchaseId: p.purchase_id, deliveryNoteId: p.delivery_note_id, date: p.date, amount: +p.amount, totalDue: +p.total_due, rest: +p.rest, paymentMode: p.payment_mode, chequeNumber: p.cheque_number, notes: p.notes }));
-          return m;
-        });
+            return { pompistes, brigadeChefs, gerants, magasinWorkers };
+          }),
 
-        // Merge client sub-records
-        const clientsWithSub = (clientsRaw as any[]).map(c => {
-          const m = mapClient(c);
-          m.appointments      = of(clientApptBy, c.id).map(a => ({ id: a.id, saleId: a.sale_id, date: a.date, amount: +a.amount, notes: a.notes, isPaid: a.is_paid }));
-          m.transactionHistory = of(clientTxBy, c.id).map(t => ({ id: t.id, date: t.date, type: t.type, amount: +t.amount, mode: t.mode, receiptNumber: t.receipt_number, receiptPhoto: t.receipt_photo_url, notes: t.notes }));
-          return m;
-        });
+          // Fournisseurs : échéances et règlements.
+          takeUnit('suppliers', [supplierApptRaw, supplierDebtRaw], () => {
+            const supplierApptBy = groupBy(supplierApptRaw as any[], a => a.supplier_id);
+            const supplierDebtBy = groupBy(supplierDebtRaw as any[], p => p.supplier_id);
+            return {
+              suppliers: (suppliersRaw as any[]).map(s => {
+                const m = mapSupplier(s);
+                m.appointments = of(supplierApptBy, s.id).map(a => ({ id: a.id, purchaseId: a.purchase_id, date: a.date, amount: +a.amount, notes: a.notes, isPaid: a.is_paid }));
+                m.debtPayments = of(supplierDebtBy, s.id).map(p => ({ id: p.id, purchaseId: p.purchase_id, deliveryNoteId: p.delivery_note_id, date: p.date, amount: +p.amount, totalDue: +p.total_due, rest: +p.rest, paymentMode: p.payment_mode, chequeNumber: p.cheque_number, notes: p.notes }));
+                return m;
+              }),
+            };
+          }),
 
-        const tpeTransactions = (tpeRaw as any[]).map(mapTpeTransaction);
+          // Clients : échéances et mouvements.
+          takeUnit('clients', [clientApptRaw, clientTxRaw], () => {
+            const clientApptBy = groupBy(clientApptRaw as any[], a => a.client_id);
+            const clientTxBy   = groupBy(clientTxRaw as any[], t => t.client_id);
+            return {
+              clients: (clientsRaw as any[]).map(c => {
+                const m = mapClient(c);
+                m.appointments      = of(clientApptBy, c.id).map(a => ({ id: a.id, saleId: a.sale_id, date: a.date, amount: +a.amount, notes: a.notes, isPaid: a.is_paid }));
+                m.transactionHistory = of(clientTxBy, c.id).map(t => ({ id: t.id, date: t.date, type: t.type, amount: +t.amount, mode: t.mode, receiptNumber: t.receipt_number, receiptPhoto: t.receipt_photo_url, notes: t.notes }));
+                return m;
+              }),
+            };
+          }),
 
-        const brigadeDecalageAlerts = (alertsRaw as any[]).map(mapBrigadeDecalageAlert);
-
+          takeUnit('tpe', [tpeRaw], () => ({ tpeTransactions: (tpeRaw as any[]).map(mapTpeTransaction) })),
+          takeUnit('decalageAlerts', [alertsRaw], () => ({ brigadeDecalageAlerts: (alertsRaw as any[]).map(mapBrigadeDecalageAlert) })),
+          takeUnit('brigadeAccountings', [brigadeAccountings], () => ({ brigadeAccountings: brigadeAccountings as BrigadeAccounting[] })),
+        );
 
         // L'historique (brigades, trésorerie) doit être en place avant de
         // déclarer le chargement terminé.
         await historyP;
         if (cancelled) return;
 
-        dispatch({
-          type: 'HYDRATE',
-          payload: {
-            isSyncing: false,
-            fuelSales, shopSales, deliveryNotes, purchases,
-            fuelInvoices, fuelReceipts,
-            expenses, inventories, dailyReports,
-            tpeTransactions,
-            brigadeDecalageAlerts,
-            brigadeAccountings,
-            pompistes:       pompistesWithPayroll,
-            brigadeChefs:    brigadeChefWithPayroll,
-            gerants:         gerantsWithPayroll,
-            magasinWorkers:  magasinWithPayroll,
-            suppliers:       suppliersWithSub,
-            clients:         clientsWithSub,
-          },
-        });
+        // Tant que l'historique des brigades manque, leur création reste
+        // bloquée (`isSyncing`) : ouvrir une brigade sans connaître la
+        // précédente fausserait ses index de départ. Avant, l'échec du
+        // démarrage remettait ce verrou à `false`.
+        const historyReady = !HISTORY_UNITS.some(u => failedUnits.has(u));
+        dispatch({ type: 'HYDRATE', payload: { ...phase2Payload, isSyncing: !historyReady } });
+        phase1AutoRetries.current = 0;
 
-        dispatch({ type: 'SET_HYDRATION_STATUS', payload: { __phase2: { state: 'ready' } } });
-        console.log('[hydrate] Phase 2 complete — all data loaded');
+        if (!failedUnits.size) {
+          dispatch({ type: 'SET_HYDRATION_STATUS', payload: { __phase2: { state: 'ready' } } });
+          console.log('[hydrate] Phase 2 complete — all data loaded');
+        } else {
+          // Rien de bloquant : l'application tourne, la bannière nomme ce qui
+          // manque, et ces lots-là sont relus seuls — sans écran de chargement
+          // ni « Rechargez la page ».
+          console.warn(`[hydrate] Phase 2 partielle — relecture programmée : ${[...failedUnits].join(', ')}`);
+          failedUnits.forEach(u => pendingUnits.add(u));
+          retryFailedUnitsRef.current = () => {
+            if (cancelled || !pendingUnits.size) return false;
+            void runUnitRetry();
+            return true;
+          };
+          scheduleUnitRetry();
+        }
 
       } catch (err) {
         clearTimeout(phase1Timeout);
         if (cancelled) return;
+        // Le VRAI message — une erreur supabase-js est un objet, pas une
+        // `Error` : elle s'affichait « Erreur inconnue ».
+        const message = errorMessage(err);
         console.error('[hydrate] Critical error in Phase 1:', err);
         dispatch({ type: 'SET_LOADING', payload: false });
-        dispatch({ type: 'HYDRATE', payload: { isSyncing: false } });
         dispatch({
           type: 'SET_HYDRATION_STATUS',
-          payload: { __phase2: { state: 'error' }, __startup: { state: 'error', error: err instanceof Error ? err.message : 'Erreur inconnue', at: Date.now() } },
+          payload: { __phase2: { state: 'error', error: message }, __startup: { state: 'error', error: message, at: Date.now() } },
         });
+        // Une coupure passagère se répare seule : nouvel essai automatique
+        // (trois au plus d'affilée), le bouton « Réessayer » restant
+        // disponible entre-temps.
+        const autoRetry = phase1AutoRetries.current < PHASE1_AUTO_RETRY_DELAYS_MS.length;
         dispatch({
           type: 'ADD_TOAST',
           payload: {
             type: 'error',
-            message: `Erreur de chargement: ${err instanceof Error ? err.message : 'Erreur inconnue'}. Rechargez la page.`,
+            message: autoRetry
+              ? `Erreur de chargement : ${message}. Nouvel essai automatique dans quelques secondes.`
+              : `Erreur de chargement : ${message}. Cliquez sur « Réessayer » ou rechargez la page.`,
           },
         });
+        if (autoRetry) {
+          const delay = PHASE1_AUTO_RETRY_DELAYS_MS[phase1AutoRetries.current++];
+          retryTimers.push(setTimeout(() => {
+            if (cancelled || isHydrating.current) return;
+            hydratedForUser.current = null;
+            setRetryVersion(v => v + 1);
+          }, delay));
+        }
       }
     }
 
@@ -4060,6 +4399,8 @@ export const AppProvider = ({ children }: AppProviderProps) => {
       cancelled = true;
       hydratedForUser.current = null;
       clearTimeout(phase1Timeout);
+      retryTimers.forEach(clearTimeout);
+      retryFailedUnitsRef.current = null;
     };
   }, [dispatch, sessionUserId, retryVersion]);
 
@@ -4118,35 +4459,16 @@ export const AppProvider = ({ children }: AppProviderProps) => {
       },
       // Idem : sans ses articles, une vente magasin ne dit plus ce qui a été pris.
       shop_sales: async () => ({ shopSales: await loadShopSalesEnriched() }),
-      delivery_notes: async () => {
-        // Rebuild WITH sub-records — a lossy refetch here would drop `items`,
-        // and later edits/deletes would then roll back only the first cuve.
-        const raw          = await db.getDeliveryNotes();
-        const photosData   = await supabase.from('delivery_note_photos').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
-        const paymentsData = await supabase.from('delivery_note_payments').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
-        const itemsData    = await supabase.from('delivery_note_items').select('*').then(r => { if (r.error) throw r.error; return r.data ?? []; });
-        const deliveryNotes = (raw as any[]).map(d => {
-          const m = mapDeliveryNote(d);
-          m.photos   = rowsWhere(photosData as any[], 'delivery_note_id', d.id).map(p => p.photo_url);
-          m.items    = rowsWhere(itemsData as any[], 'delivery_note_id', d.id).map(mapDeliveryNoteItem);
-          m.payments = rowsWhere(paymentsData as any[], 'delivery_note_id', d.id).map(p => ({ id: p.id, date: p.date, amount: +p.amount, mode: p.mode, receiptNumber: p.receipt_number, receiptPhoto: p.receipt_photo_url }));
-          return m;
-        });
-        return { deliveryNotes };
-      },
-      purchases: async () => {
-        // Rebuild WITH sub-records — exactly like `delivery_notes` above. Mapping
-        // the header alone dropped `items` and `payments` from EVERY achat as soon
-        // as any realtime event fired, and a later edit or delete then rolled back
-        // nothing at all on the cuves (the rollback reads `items`).
-        // Every write path touches the `purchases` row itself, so this one
-        // subscription is enough to cover item/payment changes too.
-        const { data, error: purchaseError } = await supabase.from('purchases').select('*').order('created_at', { ascending: false }).limit(500);
-        const { data: items, error: itemsError } = await supabase.from('purchase_items').select('*');
-        const { data: pays, error: paysError } = await supabase.from('purchase_payments').select('*');
-        if (purchaseError || itemsError || paysError) throw purchaseError || itemsError || paysError;
-        return { purchases: buildPurchases((data ?? []) as any[], (items ?? []) as any[], (pays ?? []) as any[]) };
-      },
+      // Rebuild WITH sub-records — a lossy refetch here would drop `items`,
+      // and later edits/deletes would then roll back only the first cuve.
+      delivery_notes: loadDeliveryNotesEnriched,
+      // Rebuild WITH sub-records — exactly like `delivery_notes` above. Mapping
+      // the header alone dropped `items` and `payments` from EVERY achat as soon
+      // as any realtime event fired, and a later edit or delete then rolled back
+      // nothing at all on the cuves (the rollback reads `items`).
+      // Every write path touches the `purchases` row itself, so this one
+      // subscription is enough to cover item/payment changes too.
+      purchases: loadPurchasesEnriched,
     };
 
     const unsubs: (() => void)[] = [];

@@ -6,62 +6,109 @@
  *   const biz = useBiz('cafeteria');
  *   biz.state.products; biz.add('products', {...}); await biz.flush();
  *
- * ─── POURQUOI UNE CRÉATION NE PEUT PLUS SE PERDRE ──────────────────────────────
- * L'état des parties tient dans UNE ligne JSON partagée. Chaque poste en gardait
- * une copie complète et la RÉÉCRIVAIT en entier — d'où deux pertes de données
- * silencieuses, celles qui faisaient disparaître un produit tout juste créé :
+ * ─── POURQUOI LA CAFÉTÉRIA S'OUVRE MAINTENANT TOUT DE SUITE ────────────────────
+ * Les deux parties tiennent dans UNE ligne JSON de 6,2 Mo, dont 5,4 Mo pour le
+ * seul Lavage. Chaque poste la téléchargeait EN ENTIER à l'ouverture — en même
+ * temps que le démarrage du carburant, qu'elle faisait échouer (« Erreur de
+ * chargement : Erreur inconnue ») — puis de nouveau après CHAQUE
+ * enregistrement de n'importe quel poste. Et à chaque modification, l'état
+ * complet était sérialisé pour le navigateur, où il ne tenait même plus.
  *
- *   1. AU DÉMARRAGE, la copie du serveur ÉCRASAIT la copie locale. Un produit
- *      créé puis suivi d'un rafraîchissement dans la seconde (avant que l'envoi
- *      différé ne parte) n'existait plus nulle part.
- *   2. ENTRE DEUX POSTES, le dernier qui écrivait gagnait. Le poste B
- *      enregistrait sa copie — vieille de dix minutes — et le produit créé par
- *      le poste A disparaissait.
- *   3. Une écriture refusée par le serveur était AVALÉE : l'écran affichait
- *      « Produit créé » alors que rien n'était parti.
+ * Désormais (voir `src/lib/bizSyncEngine.ts`) :
+ *   • chaque partie est lue SEULE — la Cafétéria pèse ~0,8 Mo ;
+ *   • la partie à l'écran passe en premier ; les autres suivent en
+ *     arrière-plan, une fois le carburant chargé, et seulement pour les profils
+ *     qui en affichent quelque chose ;
+ *   • un employé d'une partie ne télécharge jamais l'autre ;
+ *   • un enregistrement n'envoie que les lignes changées de SA partie ;
+ *   • une révision annoncée ne fait relire que les parties affichées ;
+ *   • plus de copie complète dans le navigateur : seul un petit JOURNAL des
+ *     modifications pas encore confirmées y est gardé, pour qu'une fermeture
+ *     hors ligne ne perde rien.
  *
- * Ce qui les remplace :
- *   • FUSION, jamais d'écrasement — `mergeBizState` réunit les deux côtés ligne
- *     par ligne (voir `src/lib/bizSync.ts`), au démarrage comme à l'écriture ;
- *   • LIRE-FUSIONNER-ÉCRIRE à chaque enregistrement, avec un contrôle de
- *     révision côté serveur : une écriture bâtie sur un état périmé est refusée,
- *     refusionnée, puis rejouée ;
- *   • les erreurs REMONTENT — `flush()` rend la main avec le verdict du serveur,
- *     et la création de produit garde un brouillon tant qu'il n'est pas bon.
+ * ─── CE QUI NE CHANGE PAS : AUCUNE CRÉATION NE SE PERD ─────────────────────────
+ *   • FUSION, jamais d'écrasement — les deux côtés sont réunis ligne par ligne
+ *     (`src/lib/bizSync.ts`), au chargement comme à l'écriture ;
+ *   • contrôle de RÉVISION côté serveur : une écriture bâtie sur un état
+ *     périmé est refusée, refusionnée, puis rejouée ;
+ *   • les erreurs REMONTENT — `flush()` rend le verdict du serveur, et la
+ *     création de produit garde un brouillon tant qu'il n'est pas bon ;
+ *   • sans lecture réussie du serveur, RIEN n'est écrit.
  * ──────────────────────────────────────────────────────────────────────────────
  */
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { BizState, ModuleKey, ModuleState, BizCollection, BizSession, BizProduct } from '../lib/bizConfig';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { BizState, ModuleKey, ModuleState, BizCollection, BizSession, BizProduct, MODULES } from '../lib/bizConfig';
 import { emptyBizState, EMPTY_MODULE } from '../lib/bizSeed';
 import {
-  loadBizStoreSnapshot, peekBizStoreRev, saveBizStore, saveBizStoreDelta,
-  subscribeTable, BizStoreSnapshot, BizStoreDeltaResult,
+  loadBizStoreModules, peekBizStoreRevStatus, saveBizStore, saveBizStoreDelta, subscribeTable,
 } from '../lib/supabase';
-import { computeBizDelta, countsMatch } from '../lib/bizDelta';
 import { loadBizSessions } from '../lib/bizSessions';
 import {
   loadBizProducts, saveBizProducts, deleteBizProducts, mergeRemoteProducts,
   productsMissingFromRemote, ProductRowInput,
 } from '../lib/bizProducts';
-import { mergeBizState, stampItem, nowIso, SyncModuleState, STAMP } from '../lib/bizSync';
+import {
+  stampItem, nowIso, SyncModuleState, STAMP, MODULE_KEYS, MERGE_COLLECTIONS, mergeModuleState,
+} from '../lib/bizSync';
 import { purgeSeedRows, relinkOrphanRefs } from '../lib/bizSeedPurge';
+import { BizSyncEngine, BizServer, BizEngineHost } from '../lib/bizSyncEngine';
+import { errorMessage } from '../lib/errorMessage';
+import { useAppState } from './AppContext';
 
-const STORAGE_KEY = 'stationpro_biz_v1';
+/**
+ * Ancienne copie COMPLÈTE de l'état dans le navigateur. Elle n'est plus
+ * écrite : à 6 Mo elle dépassait le quota (l'écriture échouait à chaque
+ * modification, après avoir coûté une sérialisation complète). Relue une
+ * dernière fois au démarrage — si elle est récente, ce qu'elle porte de plus
+ * que le serveur repart — puis effacée.
+ */
+const LEGACY_STORAGE_KEY = 'stationpro_biz_v1';
+/** Journal des modifications pas encore confirmées par le serveur, une entrée par partie. */
+const JOURNAL_PREFIX = 'stationpro_biz_pending_v1:';
+/**
+ * Au-delà, une copie locale n'est plus rejouée : le serveur oublie ses pierres
+ * tombales au bout de 60 jours, une vieille copie ferait revenir des lignes
+ * supprimées depuis.
+ */
+const LOCAL_COPY_MAX_AGE_MS = 30 * 86_400_000;
 
 /**
  * Délai avant l'envoi d'une modification (regroupe les rafales de saisie).
- *
- * Porté de 600 ms à 2,5 s : chaque envoi écrit le blob COMPLET (~560 Ko), donc
- * une vente encaissée toutes les quelques secondes déclenchait autant d'envois
- * intégraux — c'est une des causes de la saturation de la base du 2026-08-10.
- * Rien n'est risqué par l'attente : la copie locale est écrite de façon
- * synchrone dans le navigateur à chaque modification, les flux critiques
- * appellent `flush()` explicitement, et la fermeture de la page envoie ce qui
- * reste (visibilitychange / pagehide).
+ * Rien n'est risqué par l'attente : les flux critiques appellent `flush()`
+ * explicitement, et la fermeture de la page envoie ce qui reste — et le garde
+ * dans le journal local si l'envoi ne peut pas partir.
  */
 const SAVE_DEBOUNCE_MS = 2_500;
-/** Nombre de refusions autorisées quand le serveur signale un conflit. */
-const MAX_CONFLICT_RETRIES = 4;
+/** Nouvel essai après un enregistrement en échec. */
+const SAVE_RETRY_MS = 5_000;
+
+/** Relecture d'une partie affichée après une révision annoncée par un autre poste. */
+const FOCUS_REFRESH_DELAY_MS = 300;
+/**
+ * Écart maximal imposé entre deux relectures d'une même partie. L'écart réel
+ * vaut deux fois la durée de la dernière lecture : sur une liaison lente, un
+ * poste du Lavage ne passe pas son temps à retélécharger ses 5 Mo à chaque
+ * vente de la Cafétéria.
+ */
+const MAX_REFRESH_GAP_MS = 20_000;
+/** Relecture paresseuse d'une partie chargée mais pas à l'écran. */
+const BACKGROUND_REFRESH_MS = 90_000;
+/** Le chargement de fond attend la fin du démarrage du carburant — au plus ce délai. */
+const BACKGROUND_START_FALLBACK_MS = 12_000;
+/** Nouvel essai après une lecture de FOND en échec. */
+const LOAD_RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
+/**
+ * Nouvel essai pour la partie À L'ÉCRAN : quelqu'un attend devant. Plafonné à
+ * 15 s — le serveur reste protégé par le disjoncteur de la partie (une seule
+ * sonde réseau toutes les 10 s au pire, voir `bizPartReads`).
+ */
+const FOCUS_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 15_000];
+
+/** Pages qui affichent les DEUX parties. */
+const ALL_PARTS_ROUTES = ['/expenses', '/caisse-generale', '/general-reports'];
+/** Profils du carburant : aucun de leurs écrans permanents ne lit les parties. */
+const FUEL_ONLY_ROLES = new Set(['pompiste', 'chef_brigade', 'magasin']);
 
 /**
  * Délai avant l'envoi des lignes PRODUIT dans leur table.
@@ -213,27 +260,13 @@ const MERGED_COLLECTIONS: BizCollection[] = [
   'inventaires', 'messageTemplates', 'rappels',
 ];
 
-
-/**
- * Brings a state saved by an older build up to the current shape:
- *  • the Restaurant part was removed        → its data folds into Cafétéria
- *  • the Magasin part was removed          → its data folds into Lavage
- *    (that part now hosts the point-de-vente and ventes screens)
- *  • the Services catalogue was removed     → each intervention keeps the sum of
- *    its services as the hand-typed `serviceTotal`
- *  • appointments were removed              → kept as pending interventions
- *  • the new `sessions` / `payRequests` collections are created empty
- *
- * Merging deletes the legacy key, so the migration never runs twice.
- */
-function migrate(raw: any): BizState | null {
-  if (!raw || typeof raw !== 'object') return null;
+/** Plie les parties retirées dans celles qui leur survivent (copies très anciennes). */
+function foldRemovedParts(raw: any): any {
   const state: any = { ...raw };
-
   const fold = (from: string, into: ModuleKey) => {
     const src = state[from];
     if (!src) return;
-    const dst = state[into] || EMPTY_MODULE();
+    const dst = { ...(state[into] || EMPTY_MODULE()) };
     for (const coll of MERGED_COLLECTIONS) {
       const a = Array.isArray(dst[coll]) ? dst[coll] : [];
       const b = Array.isArray(src[coll]) ? src[coll] : [];
@@ -243,85 +276,232 @@ function migrate(raw: any): BizState | null {
     state[into] = dst;
     delete state[from];
   };
+  // the Restaurant part was removed → its data folds into Cafétéria;
+  // the Magasin part was removed   → its data folds into Lavage (which now
+  // hosts the point-de-vente and ventes screens).
   fold('restaurant', 'cafeteria');
   fold('magasin', 'lavage');
-
-  for (const key of ['cafeteria', 'lavage'] as ModuleKey[]) {
-    const mod = state[key] || EMPTY_MODULE();
-    // Guarantee every collection of the current ModuleState exists.
-    const base: any = EMPTY_MODULE();
-    for (const k of Object.keys(base)) if (!Array.isArray(mod[k])) mod[k] = base[k];
-    // Méta-données de fusion (ajoutées par une version plus récente).
-    if (!mod.deletedIds || typeof mod.deletedIds !== 'object') mod.deletedIds = {};
-    // Reste du jeu de démonstration retiré : il ne doit plus rien peupler —
-    // sans pour autant couper les liens des lignes de la station.
-    purgeSeedRows(mod);
-    // Filet pour les copies déjà abîmées par la première version du nettoyage :
-    // un produit sans catégorie vivante retrouve la sienne par son nom.
-    relinkOrphanRefs(mod);
-
-    mod.reparations = (mod.reparations as any[]).map(r => {
-      const legacyServices: { price?: number }[] = Array.isArray(r.services) ? r.services : [];
-      const serviceTotal = typeof r.serviceTotal === 'number'
-        ? r.serviceTotal
-        : legacyServices.reduce((s, x) => s + (Number(x.price) || 0), 0);
-      const { services, comingDate, ...rest } = r;
-      const kind = r.kind === 'appointment' ? 'reparation' : r.kind;
-      // One prestation per intervention before the multi-prestation form existed:
-      // rebuilding it here means every screen can read `prestations` blindly.
-      const prestations = Array.isArray(r.prestations) && r.prestations.length
-        ? r.prestations
-        : (serviceTotal > 0
-          ? [{
-            id: `${r.id}-p1`,
-            kind: kind === 'mixte' ? 'reparation' : kind,
-            label: r.problem || (kind === 'lavage' ? 'Lavage' : 'Vidange'),
-            amount: serviceTotal,
-            workerIds: Array.isArray(r.workers) ? r.workers : [],
-          }]
-          : []);
-      const productsTotal = (Array.isArray(r.usedProducts) ? r.usedProducts : [])
-        .reduce((s: number, x: any) => s + (Number(x.total) || (Number(x.qty) || 0) * (Number(x.unitPrice) || 0)), 0);
-      return {
-        ...rest,
-        serviceTotal,
-        prestations,
-        // No remise existed before: the subtotal is simply the old total.
-        subtotal: typeof r.subtotal === 'number' ? r.subtotal : serviceTotal + productsTotal,
-        discountType: r.discountType,
-        discountValue: r.discountValue,
-        discountAmount: typeof r.discountAmount === 'number' ? r.discountAmount : 0,
-        kind,
-        status: r.kind === 'appointment' ? 'pending' : r.status,
-      };
-    });
-
-    // Lavage employees created before the speciality existed are polyvalent, so
-    // they keep showing up on both kinds of prestation.
-    mod.workers = (mod.workers as any[]).map(w => ({
-      ...w,
-      workerKind: w.workerKind || (key === 'lavage' ? 'both' : undefined),
-    }));
-    delete mod.services;
-    state[key] = mod;
-  }
-
-  // Drop any other unknown top-level part so the store stays exactly two parts.
-  for (const k of Object.keys(state)) {
-    if (k !== 'cafeteria' && k !== 'lavage') delete state[k];
-  }
-  return isValidState(state) ? (state as BizState) : null;
+  return state;
 }
 
-function loadInitial(): BizState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const migrated = migrate(JSON.parse(raw));
-      if (migrated) return migrated;
+/**
+ * Brings ONE part, as saved by an older build, up to the current shape:
+ *  • the Services catalogue was removed     → each intervention keeps the sum of
+ *    its services as the hand-typed `serviceTotal`
+ *  • appointments were removed              → kept as pending interventions
+ *  • the new `sessions` / `payRequests` collections are created empty
+ *
+ * Each part is read — and therefore migrated — on its own: the Cafétéria
+ * screen never pays for the Lavage. A missing part (`null`) is an empty one.
+ */
+export function migrateModule(key: ModuleKey, raw: unknown): ModuleState {
+  const mod: any = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? { ...(raw as object) }
+    : EMPTY_MODULE();
+  // Guarantee every collection of the current ModuleState exists.
+  const base: any = EMPTY_MODULE();
+  for (const k of Object.keys(base)) if (!Array.isArray(mod[k])) mod[k] = base[k];
+  // Méta-données de fusion (ajoutées par une version plus récente).
+  if (!mod.deletedIds || typeof mod.deletedIds !== 'object') mod.deletedIds = {};
+  // Reste du jeu de démonstration retiré : il ne doit plus rien peupler —
+  // sans pour autant couper les liens des lignes de la station.
+  purgeSeedRows(mod);
+  // Filet pour les copies déjà abîmées par la première version du nettoyage :
+  // un produit sans catégorie vivante retrouve la sienne par son nom.
+  relinkOrphanRefs(mod);
+
+  mod.reparations = (mod.reparations as any[]).map(r => {
+    const legacyServices: { price?: number }[] = Array.isArray(r.services) ? r.services : [];
+    const serviceTotal = typeof r.serviceTotal === 'number'
+      ? r.serviceTotal
+      : legacyServices.reduce((s, x) => s + (Number(x.price) || 0), 0);
+    const { services, comingDate, ...rest } = r;
+    const kind = r.kind === 'appointment' ? 'reparation' : r.kind;
+    // One prestation per intervention before the multi-prestation form existed:
+    // rebuilding it here means every screen can read `prestations` blindly.
+    const prestations = Array.isArray(r.prestations) && r.prestations.length
+      ? r.prestations
+      : (serviceTotal > 0
+        ? [{
+          id: `${r.id}-p1`,
+          kind: kind === 'mixte' ? 'reparation' : kind,
+          label: r.problem || (kind === 'lavage' ? 'Lavage' : 'Vidange'),
+          amount: serviceTotal,
+          workerIds: Array.isArray(r.workers) ? r.workers : [],
+        }]
+        : []);
+    const productsTotal = (Array.isArray(r.usedProducts) ? r.usedProducts : [])
+      .reduce((s: number, x: any) => s + (Number(x.total) || (Number(x.qty) || 0) * (Number(x.unitPrice) || 0)), 0);
+    return {
+      ...rest,
+      serviceTotal,
+      prestations,
+      // No remise existed before: the subtotal is simply the old total.
+      subtotal: typeof r.subtotal === 'number' ? r.subtotal : serviceTotal + productsTotal,
+      discountType: r.discountType,
+      discountValue: r.discountValue,
+      discountAmount: typeof r.discountAmount === 'number' ? r.discountAmount : 0,
+      kind,
+      status: r.kind === 'appointment' ? 'pending' : r.status,
+    };
+  });
+
+  // Lavage employees created before the speciality existed are polyvalent, so
+  // they keep showing up on both kinds of prestation.
+  mod.workers = (mod.workers as any[]).map(w => ({
+    ...w,
+    workerKind: w.workerKind || (key === 'lavage' ? 'both' : undefined),
+  }));
+  delete mod.services;
+  return mod as ModuleState;
+}
+
+/** Une copie COMPLÈTE (ancien cache du navigateur), ramenée à la forme actuelle. */
+function migrate(raw: any): BizState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const state = foldRemovedParts(raw);
+  const out = {
+    cafeteria: migrateModule('cafeteria', state.cafeteria),
+    lavage: migrateModule('lavage', state.lavage),
+  };
+  return isValidState(out) ? out : null;
+}
+
+// ─── Copie locale : le journal des modifications en attente ─────────────────────
+/** Ce que le serveur sait faire pour le moteur de synchronisation. */
+const SERVER: BizServer = {
+  peekRev: () => peekBizStoreRevStatus(),
+  readModules: modules => loadBizStoreModules(modules),
+  saveDelta: (delta, baseRev) => saveBizStoreDelta(delta, baseRev),
+  saveFull: (state, baseRev) => saveBizStore(state, baseRev),
+};
+
+/** Horodatage d'écriture le plus récent d'une copie — dit son âge réel. */
+function newestStamp(state: BizState): number {
+  const ceiling = Date.now() + 86_400_000;   // une horloge en avance ne compte pas
+  let newest = 0;
+  const see = (v: unknown) => {
+    const t = typeof v === 'string' ? Date.parse(v) : NaN;
+    if (Number.isFinite(t) && t > newest && t <= ceiling) newest = t;
+  };
+  for (const m of MODULE_KEYS) {
+    const mod: any = state[m];
+    for (const coll of MERGE_COLLECTIONS) {
+      const rows = Array.isArray(mod?.[coll]) ? mod[coll] : [];
+      for (const row of rows) see(row?.[STAMP]);
     }
-  } catch { /* ignore corrupt storage */ }
-  return emptyBizState();
+    for (const at of Object.values(mod?.deletedIds || {})) see(at);
+  }
+  return newest;
+}
+
+/** Lue une seule fois par chargement de l'application (puis effacée du navigateur). */
+let legacyCopy: BizState | null | undefined;
+function takeLegacyCopy(): BizState | null {
+  if (legacyCopy !== undefined) return legacyCopy;
+  legacyCopy = null;
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(LEGACY_STORAGE_KEY); } catch { return null; }
+  if (raw === null) return null;
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* ignore */ }
+  try {
+    const state = migrate(JSON.parse(raw));
+    if (state && Date.now() - newestStamp(state) <= LOCAL_COPY_MAX_AGE_MS) legacyCopy = state;
+  } catch { /* copie illisible : ignorée */ }
+  return legacyCopy;
+}
+
+function readJournal(m: ModuleKey): Partial<SyncModuleState> | null {
+  try {
+    const raw = localStorage.getItem(JOURNAL_PREFIX + m);
+    if (!raw) return null;
+    const entry = JSON.parse(raw);
+    if (!entry || entry.v !== 1 || !entry.module || typeof entry.module !== 'object') return null;
+    const at = Date.parse(entry.at);
+    if (!Number.isFinite(at) || Date.now() - at > LOCAL_COPY_MAX_AGE_MS) return null;
+    return entry.module as Partial<SyncModuleState>;
+  } catch {
+    return null;
+  }
+}
+
+function writeJournal(m: ModuleKey, partial: Partial<SyncModuleState>): boolean {
+  try {
+    localStorage.setItem(JOURNAL_PREFIX + m, JSON.stringify({ v: 1, at: nowIso(), module: partial }));
+    return true;
+  } catch {
+    return false;   // quota : l'envoi au serveur reste la vraie sauvegarde
+  }
+}
+
+function clearJournal(m: ModuleKey): void {
+  try { localStorage.removeItem(JOURNAL_PREFIX + m); } catch { /* ignore */ }
+}
+
+interface Boot {
+  state: BizState;
+  /** Parties dont la copie locale porte peut-être du travail jamais envoyé. */
+  restored: ModuleKey[];
+  /** Parties qui ont une entrée de journal dans le navigateur. */
+  journaled: ModuleKey[];
+}
+
+/**
+ * État de départ : vide — ce qui s'affiche vient du serveur — sauf ce que le
+ * journal (ou l'ancienne copie, une dernière fois) garde de modifications qui
+ * n'avaient pas pu partir. Ces parties partent « à envoyer » : dès qu'elles
+ * sont lues, la fusion décide de ce qui manque encore au serveur.
+ */
+function bootLocalState(): Boot {
+  let state = emptyBizState();
+  const restored = new Set<ModuleKey>();
+  const journaled: ModuleKey[] = [];
+  const legacy = takeLegacyCopy();
+  if (legacy) {
+    state = legacy;
+    MODULE_KEYS.forEach(m => restored.add(m));
+  }
+  for (const m of MODULE_KEYS) {
+    const partial = readJournal(m);
+    if (!partial) continue;
+    journaled.push(m);
+    restored.add(m);
+    state = {
+      ...state,
+      [m]: mergeModuleState(state[m] as SyncModuleState, partial as SyncModuleState) as ModuleState,
+    };
+  }
+  return { state, restored: [...restored], journaled };
+}
+
+function asModuleKey(v: unknown): ModuleKey | null {
+  return MODULE_KEYS.includes(v as ModuleKey) ? (v as ModuleKey) : null;
+}
+
+/** Parties qu'affiche la page `pathname`. */
+export function focusModulesFor(pathname: string): ModuleKey[] {
+  const p = pathname.replace(/\/+$/, '') || '/';
+  const under = (base: string) => p === base || p.startsWith(`${base}/`);
+  for (const m of MODULE_KEYS) if (under(MODULES[m].base)) return [m];
+  if (ALL_PARTS_ROUTES.some(under)) return [...MODULE_KEYS];
+  return [];
+}
+
+function revOf(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+
+/** Un message lisible pour l'écran — le détail technique reste dans la console. */
+export function readableBizError(raw: string | null | undefined): string {
+  const msg = (raw || '').trim();
+  if (!msg) return 'Erreur inconnue';
+  if (/cooling down/i.test(msg)) return 'Serveur momentanément saturé — nouvel essai automatique dans un instant';
+  if (/Backend unavailable/i.test(msg)) return `Serveur indisponible (${msg.match(/HTTP \d+/)?.[0] ?? 'erreur'}) — nouvel essai automatique`;
+  if (/timed? ?out|timeout|aborted/i.test(msg)) return 'Le serveur met trop de temps à répondre — nouvel essai automatique';
+  if (/Failed to fetch|NetworkError|Load failed|network/i.test(msg)) return 'Connexion au serveur impossible — vérifiez le réseau';
+  return msg;
 }
 
 // ─── Context ─────────────────────────────────────────────────────────────────────
@@ -358,22 +538,105 @@ export interface BizProductsSync {
 
 const NO_PENDING: ReadonlySet<string> = new Set();
 
+/** Où en est la lecture d'une partie. */
+export interface BizModuleStatus {
+  /** Lue au moins une fois : ce qui s'affiche est ce que porte le serveur. */
+  loaded: boolean;
+  /** Une lecture est en cours. */
+  loading: boolean;
+  /** Dernière lecture en échec (null quand tout va bien). */
+  error: string | null;
+}
+
 interface BizContextValue {
   state: BizState;
-  dispatch: React.Dispatch<Action>;
+  dispatch: (action: Action) => void;
   /** Enregistre tout de suite et rend le verdict du serveur. */
   flush: () => Promise<SaveOutcome>;
-  /** Attend qu'une écriture ait bien été prise en compte par le rendu. */
+  /** Attend qu'une écriture ait bien été prise en compte. */
   waitFor: (predicate: (s: BizState) => boolean, timeoutMs?: number) => Promise<boolean>;
   sync: BizSyncState;
   /** Écrit une fiche produit DANS SA TABLE et attend le verdict de la base. */
   confirmProduct: (module: ModuleKey, product: BizProduct, mode: 'add' | 'update') => Promise<SaveOutcome>;
   productsSync: BizProductsSync;
+  /** Lecture de chaque partie. */
+  modules: Record<ModuleKey, BizModuleStatus>;
+  /** Parties qu'affiche la page courante (et que ce poste gère). */
+  focus: ModuleKey[];
+  /** Relance tout de suite la lecture d'une partie (bouton « Réessayer »). */
+  reload: (module: ModuleKey) => void;
 }
 const Ctx = createContext<BizContextValue | null>(null);
 
-export function BizProvider({ children }: { children: React.ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadInitial);
+function statusOf(
+  engine: BizSyncEngine,
+  loading: ReadonlySet<ModuleKey>,
+  errors: Partial<Record<ModuleKey, string>>,
+): Record<ModuleKey, BizModuleStatus> {
+  const out = {} as Record<ModuleKey, BizModuleStatus>;
+  for (const m of MODULE_KEYS) {
+    out[m] = { loaded: engine.isLoaded(m), loading: loading.has(m), error: errors[m] ?? null };
+  }
+  return out;
+}
+
+const sameStatus = (a: BizModuleStatus, b: BizModuleStatus) =>
+  a.loaded === b.loaded && a.loading === b.loading && a.error === b.error;
+
+export function BizProvider({ children, userRole }: { children: React.ReactNode; userRole?: string }) {
+  // ── Qui gère quoi, et qu'affiche la page ────────────────────────────────────
+  const { currentModuleWorker, isLoading: appLoading, isSyncing: appSyncing } = useAppState();
+  const { pathname } = useLocation();
+  const isModuleWorker = userRole === 'module_worker';
+  const workerModule = isModuleWorker ? asModuleKey(currentModuleWorker?.moduleKey) : null;
+  /**
+   * Un employé d'une partie ne gère QUE la sienne — et rien tant qu'on ne sait
+   * pas laquelle (ses écrans attendent aussi). Les autres profils gèrent tout.
+   */
+  const managedKey = isModuleWorker ? (workerModule ?? '') : MODULE_KEYS.join(',');
+  const managed = useMemo(
+    () => (managedKey ? managedKey.split(',') as ModuleKey[] : []),
+    [managedKey],
+  );
+  const focusKey = focusModulesFor(pathname).filter(m => managed.includes(m)).join(',');
+  const focus = useMemo(() => (focusKey ? focusKey.split(',') as ModuleKey[] : []), [focusKey]);
+  /** Profils dont un écran permanent (alertes, pastilles du menu) lit les parties. */
+  const preload = !isModuleWorker && !FUEL_ONLY_ROLES.has(userRole ?? '');
+
+  // ── L'état local : la RÉFÉRENCE fait foi ─────────────────────────────────────
+  /**
+   * `stateRef` est mis à jour au moment même de chaque écriture — pas après le
+   * rendu. Une fusion avec le serveur part donc toujours du dernier état, même
+   * si React n'a pas encore redessiné : aucune saisie ne peut se glisser entre
+   * les deux et être perdue.
+   */
+  const bootRef = useRef<Boot | null>(null);
+  if (!bootRef.current) bootRef.current = bootLocalState();
+  const [state, setState] = useState<BizState>(bootRef.current.state);
+  const stateRef = useRef<BizState>(bootRef.current.state);
+  const commit = useCallback((next: BizState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  const engineRef = useRef<BizSyncEngine | null>(null);
+  if (!engineRef.current) {
+    const boot = bootRef.current;
+    // Ce que le journal a restauré n'est PAS confirmé : il repartira s'il
+    // manque au serveur.
+    const confirmedAtStart = { ...boot.state } as BizState;
+    for (const m of boot.restored) confirmedAtStart[m] = EMPTY_MODULE();
+    const host: BizEngineHost = {
+      getLocal: () => stateRef.current,
+      setLocal: next => commit(next),
+      migrateModule,
+    };
+    engineRef.current = new BizSyncEngine(SERVER, host, confirmedAtStart);
+    engineRef.current.setManaged(managed);
+  }
+  const engine = engineRef.current;
+  const mounted = useRef(true);
+
   const [sync, setSync] = useState<BizSyncState>({
     saving: false, pending: false, error: null, lastSavedAt: null,
   });
@@ -384,123 +647,51 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
     setSync(syncRef.current);
   }, []);
 
-  /** État courant, lisible depuis du code asynchrone sans dépendre du rendu. */
-  const stateRef = useRef(state);
-  /**
-   * DERNIER état dont le serveur a accusé réception, par RÉFÉRENCE. Tant que
-   * `stateRef.current` pointe ailleurs, il reste du travail à envoyer — c'est
-   * tout le mécanisme « y a-t-il quelque chose à enregistrer ? ».
-   */
-  const lastSavedRef = useRef<BizState | null>(null);
-  /**
-   * État que le SERVEUR porte à `revRef` — la base des envois différentiels.
-   *
-   * Pourquoi une référence à part, et pas `lastSavedRef` : ce dernier sert aussi
-   * à répondre « reste-t-il du travail à envoyer ? ». Il n'est posé au
-   * chargement que si `JSON.stringify(merged) === JSON.stringify(remote)`, et
-   * cette comparaison TEXTUELLE échoue presque toujours — `mergeModuleState`
-   * retrie les collections et complète les clés manquantes, donc le texte
-   * diffère même quand rien n'a changé. Sans cette référence, la base du delta
-   * était donc `null` à chaque ouverture : l'envoi de démarrage repartait en
-   * COMPLET, soit 6,2 Mo écrits à chaque fois que l'application s'ouvre (mesuré
-   * en production : `biz_store_save`, 5 802 ms de moyenne).
-   *
-   * Le delta, lui, compare ligne par ligne PAR `id` : un simple changement
-   * d'ordre ne produit aucune différence. Prendre l'état du serveur comme base
-   * rend donc l'envoi de démarrage vide ou minuscule.
-   *
-   * Une base périmée ne peut rien corrompre : `baseRev` est vérifiée côté
-   * serveur, qui refuse et rend son état — on fusionne et on rejoue.
-   */
-  const serverStateRef = useRef<BizState | null>(null);
-  /** Révision de la ligne partagée, pour que le serveur refuse une écriture périmée. */
-  const revRef = useRef<number | null>(null);
-  const hydratedRef = useRef(false);
-  const savingRef = useRef<Promise<SaveOutcome> | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Last snapshot read from `biz_sessions`, re-applied after any blob hydrate so
-  // the shared JSON never resurrects a stale session of another employee.
-  const sessionsRef = useRef<Record<ModuleKey, BizSession[]> | null>(null);
+  // ── Lecture de chaque partie ─────────────────────────────────────────────────
+  const loadingSet = useRef(new Set<ModuleKey>());
+  const loadErrors = useRef<Partial<Record<ModuleKey, string>>>({});
+  const [modules, setModules] = useState(() => statusOf(engine, loadingSet.current, loadErrors.current));
+  const refreshStatus = useCallback(() => {
+    if (!mounted.current) return;
+    setModules(prev => {
+      const next = statusOf(engine, loadingSet.current, loadErrors.current);
+      return MODULE_KEYS.every(m => sameStatus(prev[m], next[m])) ? prev : next;
+    });
+  }, [engine]);
 
-  // ── Enregistrement : FUSIONNER (si besoin) → ÉCRIRE ───────────────────────
-  /**
-   * Envoie l'état au serveur sans jamais écraser le travail de quelqu'un
-   * d'autre. Le garde-fou est la RÉVISION : le serveur refuse toute écriture
-   * bâtie sur une version périmée et REND alors sa version, qu'on fusionne
-   * avant de rejouer.
-   *
-   * L'ancienne version relisait le blob COMPLET avant chaque envoi « pour
-   * fusionner d'abord » — c'était redondant avec ce contrôle serveur, et c'est
-   * ce qui a doublé la charge pendant l'incident du 2026-08-10 (~560 Ko lus
-   * puis ~560 Ko écrits à chaque enregistrement, toutes les quelques secondes
-   * en pleine activité du point de vente). Tant que la révision locale est
-   * connue, on écrit DIRECTEMENT ; la lecture préalable ne subsiste que pour
-   * le tout premier envoi et pour les bases sans la colonne `rev`.
-   */
-  const pushNow = useCallback(async (): Promise<SaveOutcome> => {
-    // Version du serveur à fusionner avant d'écrire — connue sans lecture
-    // supplémentaire quand elle vient d'un refus de révision.
-    let remoteSnapshot: BizStoreSnapshot | null =
-      revRef.current === null ? await loadBizStoreSnapshot() : null;
-
-    for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt++) {
-      const remote = remoteSnapshot?.state ? migrate(remoteSnapshot.state) : null;
-
-      // Entre cette fusion et le dispatch : aucun `await`, donc aucune
-      // écriture de l'utilisateur ne peut se glisser et être perdue.
-      const candidate = remote ? mergeBizState(stateRef.current, remote) : stateRef.current;
-      if (candidate !== stateRef.current) {
-        stateRef.current = candidate;
-        dispatch({ type: 'REPLACE', state: candidate });
+  // ── Journal local ────────────────────────────────────────────────────────────
+  const journaled = useRef(new Set<ModuleKey>(bootRef.current.journaled));
+  /** État de chaque partie au moment de sa dernière écriture dans le journal. */
+  const journalOf = useRef<Partial<Record<ModuleKey, ModuleState>>>({});
+  /** Garde dans le navigateur ce qui n'a pas pu partir (hors ligne, fermeture). */
+  const writeJournals = useCallback(() => {
+    const local = stateRef.current;
+    for (const m of engine.dirtyModules()) {
+      if (journalOf.current[m] === local[m]) continue;   // déjà écrit pour cet état
+      let partial: Partial<SyncModuleState> | null = null;
+      try { partial = engine.pendingPartial(m); } catch { partial = null; }
+      if (!partial) continue;
+      if (writeJournal(m, partial)) {
+        journaled.current.add(m);
+        journalOf.current[m] = local[m];
       }
-
-      // ── N'envoyer que ce qui a changé ────────────────────────────────────
-      // L'envoi COMPLET transportait les 6 220 ko de la ligne : 6 097 ms de
-      // moyenne, 7 312 ms au pire, pour un `statement_timeout` de 8 s (mesuré
-      // le 2026-12-02). L'écriture en base ne pèse que ~0,3 s — le coût était
-      // le transport. Un ajout de vente fait désormais ~800 octets.
-      //
-      // La BASE du delta est l'état que le serveur porte à `baseRev` : celui
-      // qu'il vient de rendre après un refus, sinon le dernier qu'il a accusé.
-      // Comme `baseRev` est vérifiée côté serveur, les lignes non envoyées sont
-      // forcément identiques des deux côtés.
-      const baseRev = remoteSnapshot?.rev ?? revRef.current;
-      if (remote) serverStateRef.current = remote;
-      const plan = computeBizDelta(serverStateRef.current, candidate);
-
-      let result: BizStoreDeltaResult = plan
-        ? await saveBizStoreDelta(plan.delta, baseRev)
-        : { ok: false, needFull: true };
-
-      if (result.ok && plan && !countsMatch(plan.counts, result.counts)) {
-        // Le delta est passé mais le serveur n'a pas reproduit les comptes
-        // attendus : on réécrit TOUT par-dessus, sur la révision qu'il rend.
-        // Un calcul de delta fautif se répare donc de lui-même.
-        console.warn('[biz] delta : comptes inattendus — réécriture complète');
-        result = await saveBizStore(candidate, result.rev ?? null);
-      } else if (result.needFull) {
-        result = await saveBizStore(candidate, baseRev);
-      }
-
-      if (result.ok) {
-        revRef.current = result.rev ?? null;
-        lastSavedRef.current = candidate;
-        // Le serveur porte maintenant exactement ce qu'on vient d'envoyer.
-        serverStateRef.current = candidate;
-        return { ok: true };
-      }
-      if (result.conflict) {
-        // Quelqu'un a écrit pendant notre envoi : sa version est DANS la
-        // réponse du serveur — on la fusionne et on rejoue, sans relire.
-        remoteSnapshot = result.remote ?? null;
-        revRef.current = result.remote?.rev ?? null;
-        continue;
-      }
-      return { ok: false, error: result.error || 'Enregistrement impossible' };
     }
-    return { ok: false, error: 'Conflit persistant avec un autre poste — nouvel essai automatique' };
-  }, []);
+  }, [engine]);
+  /** Une partie lue et sans rien en attente n'a plus besoin de journal. */
+  const clearCleanJournals = useCallback(() => {
+    if (!journaled.current.size) return;
+    const dirty = new Set(engine.dirtyModules());
+    for (const m of [...journaled.current]) {
+      if (!engine.isManaged(m) || !engine.isLoaded(m) || dirty.has(m)) continue;
+      clearJournal(m);
+      journaled.current.delete(m);
+      delete journalOf.current[m];
+    }
+  }, [engine]);
 
+  // ── Enregistrement ───────────────────────────────────────────────────────────
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savingCount = useRef(0);
   /** Envoi différé — reprogrammé tant que la saisie continue. */
   const runSaveRef = useRef<() => Promise<SaveOutcome>>(async () => ({ ok: true }));
   const scheduleSave = useCallback((delay = SAVE_DEBOUNCE_MS) => {
@@ -508,46 +699,70 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
     saveTimer.current = setTimeout(() => { saveTimer.current = null; void runSaveRef.current(); }, delay);
   }, []);
 
-  /** Un seul envoi à la fois ; les appels concurrents attendent le même. */
+  /**
+   * Envoie ce qui a changé et rend le verdict du serveur. Les appels
+   * concurrents passent l'un après l'autre (le moteur les met en file) : le
+   * second ne renvoie que ce que le premier n'emportait pas.
+   */
   const flush = useCallback(async (): Promise<SaveOutcome> => {
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
-
-    if (savingRef.current) {
-      await savingRef.current.catch(() => undefined);
-      // L'envoi précédent emportait peut-être déjà notre modification.
-      if (stateRef.current === lastSavedRef.current) {
-        const err = syncRef.current.error;
-        return err ? { ok: false, error: err } : { ok: true };
+    if (!engine.hasPending()) {
+      if (savingCount.current === 0 && (syncRef.current.pending || syncRef.current.error)) {
+        applySync({ pending: false, error: null });
       }
+      clearCleanJournals();
+      return { ok: true };
     }
-    if (stateRef.current === lastSavedRef.current && !syncRef.current.error) return { ok: true };
 
-    applySync({ saving: true });
-    const run = pushNow();
-    savingRef.current = run;
+    savingCount.current += 1;
+    if (!syncRef.current.saving) applySync({ saving: true });
     let outcome: SaveOutcome;
-    try { outcome = await run; } finally { savingRef.current = null; }
+    try {
+      const res = await engine.save();
+      outcome = res.ok ? { ok: true } : { ok: false, error: readableBizError(res.error) };
+      if (!res.ok) console.warn('[biz] enregistrement :', res.error);
+    } catch (e) {
+      console.warn('[biz] enregistrement :', e);
+      outcome = { ok: false, error: readableBizError(errorMessage(e)) };
+    } finally {
+      savingCount.current -= 1;
+    }
 
+    const pending = engine.hasPending();
     applySync({
-      saving: false,
-      pending: stateRef.current !== lastSavedRef.current,
-      error: outcome.ok ? null : outcome.error,
+      saving: savingCount.current > 0,
+      pending,
+      error: outcome.ok ? null : (outcome.error || 'Enregistrement impossible'),
       ...(outcome.ok ? { lastSavedAt: nowIso() } : {}),
     });
-
+    if (outcome.ok) clearCleanJournals(); else writeJournals();
     // De nouvelles modifications sont arrivées pendant l'envoi, ou l'envoi a
     // échoué : on repasse plus tard, l'utilisateur n'a rien à faire.
-    if (stateRef.current !== lastSavedRef.current) scheduleSave(outcome.ok ? SAVE_DEBOUNCE_MS : 5_000);
+    if (pending) scheduleSave(outcome.ok ? SAVE_DEBOUNCE_MS : SAVE_RETRY_MS);
+    // Un enregistrement peut avoir lu une partie (travail restauré du journal).
+    refreshStatus();
     return outcome;
-  }, [pushNow, applySync, scheduleSave]);
+  }, [engine, applySync, clearCleanJournals, writeJournals, scheduleSave, refreshStatus]);
 
   useEffect(() => { runSaveRef.current = flush; }, [flush]);
 
+  /** Applique une action à l'état local et programme son envoi. */
+  const apply = useCallback((action: Action) => {
+    const prev = stateRef.current;
+    const next = reducer(prev, action);
+    if (next === prev) return;
+    commit(next);
+    // Les sessions viennent de LEUR table : les recevoir ne crée rien à envoyer.
+    if (action.type === 'SET_SESSIONS') engine.adoptIfClean(prev, next);
+    if (!engine.hasPending()) return;
+    if (!syncRef.current.pending) applySync({ pending: true });
+    if (action.type !== 'SET_SESSIONS' || !saveTimer.current) scheduleSave();
+  }, [engine, commit, applySync, scheduleSave]);
+
   /**
-   * Attend qu'une écriture soit passée par le rendu avant d'enregistrer.
-   * `dispatch` ne met pas `stateRef` à jour tout de suite : sans cette attente,
-   * un « créer puis confirmer » enverrait l'état d'AVANT la création et
-   * annoncerait un succès qui ne couvre pas le produit.
+   * Attend qu'une écriture soit visible dans l'état avant d'enregistrer. Depuis
+   * que `stateRef` est mis à jour à l'écriture même, c'est immédiat ; l'attente
+   * reste un filet pour les appelants qui écrivent par un autre chemin.
    */
   const waitFor = useCallback((predicate: (s: BizState) => boolean, timeoutMs = 3_000) => (
     new Promise<boolean>(resolve => {
@@ -675,19 +890,34 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => { runProductPushRef.current = flushProducts; }, [flushProducts]);
 
   /**
-   * Applique le catalogue de la base par-dessus l'état courant. Quand rien
-   * n'attendait d'être envoyé, l'état reste PROPRE : sans cela, la moindre
+   * Applique le catalogue de la base par-dessus l'état courant — aux seules
+   * parties lues (une partie pas encore lue le recevra avec sa lecture). Une
+   * partie qui n'attendait rien reste PROPRE : sans cela, la moindre
    * modification de produit faite sur un autre poste déclencherait ici un
-   * réenregistrement complet du blob.
+   * réenregistrement du blob.
    */
   const applyRemoteCatalogue = useCallback((remote: Record<ModuleKey, BizProduct[]>) => {
-    const wasClean = stateRef.current === lastSavedRef.current;
-    const next = mergeRemoteProducts(stateRef.current, remote);
-    if (next === stateRef.current) return;
-    stateRef.current = next;
-    dispatch({ type: 'REPLACE', state: next });
-    if (wasClean) lastSavedRef.current = next;
-  }, []);
+    const scoped = {} as Record<ModuleKey, BizProduct[]>;
+    for (const m of MODULE_KEYS) {
+      scoped[m] = engine.isManaged(m) && engine.isLoaded(m) ? (remote[m] || []) : [];
+    }
+    const prev = stateRef.current;
+    const next = mergeRemoteProducts(prev, scoped);
+    if (next === prev) return;
+    commit(next);
+    engine.adoptIfClean(prev, next);
+  }, [engine, commit]);
+
+  /**
+   * RATTRAPAGE : les fiches de cette partie que la base n'a pas (créées pendant
+   * une panne réseau, ou juste avant la fermeture du navigateur) repartent
+   * d'elles-mêmes, sans que personne ait à cliquer.
+   */
+  const queueMissingProducts = useCallback((m: ModuleKey, remote: Record<ModuleKey, BizProduct[]>) => {
+    for (const row of productsMissingFromRemote(stateRef.current, remote)) {
+      if (row.module === m) queueProduct(row.module, row.product.id, row.product);
+    }
+  }, [queueProduct]);
 
   /**
    * Toute écriture de l'application passe par ici. Un produit part EN PLUS dans
@@ -702,7 +932,7 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
       const at = action.at || nowIso();
       const item = stampItem(action.item, at) as BizProduct;
       queueProduct(action.module, item.id, item);
-      dispatch({ ...action, item, at });
+      apply({ ...action, item, at });
       return;
     }
     if (action.type === 'DELETE' && action.coll === 'products') {
@@ -716,11 +946,11 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
         if (!kept.has(gone.id)) queueProduct(action.module, gone.id, null);
       }
       for (const p of items) if (p?.id) queueProduct(action.module, p.id, p);
-      dispatch({ ...action, items, at });
+      apply({ ...action, items, at });
       return;
     }
-    dispatch(action);
-  }, [queueProduct]);
+    apply(action);
+  }, [queueProduct, apply]);
 
   /**
    * Écrit une fiche produit et NE REND LA MAIN QU'AVEC LE VERDICT DE LA BASE.
@@ -757,107 +987,231 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
     return { ok: false, error: productsSyncRef.current.error || 'Enregistrement du produit impossible' };
   }, [dispatchSync, waitFor, flush, flushProducts, scheduleSave]);
 
+  // ── Sessions de travail (leur propre table) ─────────────────────────────────
+  // Last snapshot read from `biz_sessions`, re-applied after any blob read so
+  // the shared JSON never resurrects a stale session of another employee.
+  const sessionsRef = useRef<Record<ModuleKey, BizSession[]> | null>(null);
+  /** Lues dès la première lecture d'une partie — pas avant : un pompiste n'en a pas l'usage. */
+  const sessionsStarted = useRef(false);
+
   /** Re-reads the sessions table (one row per session, per employee). */
   const syncSessions = useCallback(async () => {
+    sessionsStarted.current = true;
     const remote = await loadBizSessions();
-    if (!remote) return;   // table absente (migration non passée) — le blob suffit
+    if (!remote || !mounted.current) return;   // table absente (migration non passée) — le blob suffit
     sessionsRef.current = remote;
-    dispatch({ type: 'SET_SESSIONS', sessions: remote });
+    apply({ type: 'SET_SESSIONS', sessions: remote });
+  }, [apply]);
+
+  // ── Chargement : la partie à l'écran d'abord ─────────────────────────────────
+  /** Parties à lire tout de suite : celles de la page (ou la partie de l'employé). */
+  const priorityRef = useRef<ModuleKey[]>([]);
+  /** Parties lues en arrière-plan, une à la fois, une fois le carburant chargé. */
+  const backgroundRef = useRef<ModuleKey[]>([]);
+  const bgAllowed = useRef(false);
+  /** Une relecture paresseuse des parties de fond est due. */
+  const bgDue = useRef(false);
+  const bgTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pumpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pumpAt = useRef(0);
+  const pumpRef = useRef<() => void>(() => undefined);
+  const lastRead = useRef<Partial<Record<ModuleKey, { at: number; ms: number }>>>({});
+  const failures = useRef<Partial<Record<ModuleKey, number>>>({});
+  const retryAt = useRef<Partial<Record<ModuleKey, number>>>({});
+
+  /** Relance la file de lecture dans `delay` ms — le plus tôt demandé l'emporte. */
+  const schedulePump = useCallback((delay: number) => {
+    const wait = Math.max(0, delay);
+    const at = Date.now() + wait;
+    if (pumpTimer.current && pumpAt.current <= at) return;
+    if (pumpTimer.current) clearTimeout(pumpTimer.current);
+    pumpAt.current = at;
+    pumpTimer.current = setTimeout(() => { pumpTimer.current = null; pumpRef.current(); }, wait);
   }, []);
+
+  /** Temps à attendre avant de relire cette partie (échec récent, ou relecture trop proche). */
+  const holdOff = useCallback((m: ModuleKey): number => {
+    const now = Date.now();
+    let wait = (retryAt.current[m] ?? 0) - now;
+    const last = lastRead.current[m];
+    if (last && engine.isLoaded(m)) {
+      const gap = Math.min(MAX_REFRESH_GAP_MS, Math.max(FOCUS_REFRESH_DELAY_MS, last.ms * 2));
+      wait = Math.max(wait, last.at + gap - now);
+    }
+    return wait;
+  }, [engine]);
+
+  /** Lit UNE partie, avec — à sa première lecture — le catalogue de ses produits. */
+  const runLoad = useCallback(async (m: ModuleKey) => {
+    loadingSet.current.add(m);
+    refreshStatus();
+    const first = !engine.isLoaded(m);
+    const started = Date.now();
+    if (!sessionsStarted.current) void syncSessions();
+    const [res, catalogue] = await Promise.all([
+      engine.refresh([m]),
+      first && productsSyncRef.current.relational ? loadBizProducts() : Promise.resolve(null),
+    ]);
+    loadingSet.current.delete(m);
+    lastRead.current[m] = { at: Date.now(), ms: Date.now() - started };
+    if (!mounted.current) return;
+
+    if (!res.ok) {
+      const n = failures.current[m] ?? 0;
+      failures.current[m] = n + 1;
+      const delays = priorityRef.current.includes(m) ? FOCUS_RETRY_DELAYS_MS : LOAD_RETRY_DELAYS_MS;
+      const delay = delays[Math.min(n, delays.length - 1)];
+      retryAt.current[m] = Date.now() + delay;
+      loadErrors.current[m] = readableBizError(res.error);
+      console.warn(`[biz] lecture « ${m} » :`, res.error);
+      refreshStatus();
+      schedulePump(delay);
+      return;
+    }
+    delete failures.current[m];
+    delete retryAt.current[m];
+    delete loadErrors.current[m];
+
+    // Le catalogue de la base s'applique PAR-DESSUS : c'est elle qui fait
+    // autorité sur les produits. Une lecture EN ÉCHEC ne conclut rien (surtout
+    // pas « le catalogue est vide ») : on garde ce qu'on a.
+    if (catalogue?.status === 'ok') {
+      applyRemoteCatalogue(catalogue.products);
+      queueMissingProducts(m, catalogue.products);
+    } else if (catalogue?.status === 'missing') {
+      applyProductsSync({ relational: false });
+    }
+    // The blob may carry an old copy of the sessions: the table wins.
+    if (sessionsRef.current) apply({ type: 'SET_SESSIONS', sessions: sessionsRef.current });
+
+    clearCleanJournals();
+    // Travail restauré du journal, ou saisi pendant la lecture : il part.
+    if (engine.hasPending()) {
+      if (!syncRef.current.pending) applySync({ pending: true });
+      if (!saveTimer.current) scheduleSave();
+    }
+    refreshStatus();
+    pumpRef.current();
+  }, [
+    engine, refreshStatus, syncSessions, schedulePump, applyRemoteCatalogue, queueMissingProducts,
+    applyProductsSync, apply, clearCleanJournals, applySync, scheduleSave,
+  ]);
 
   /**
-   * Récupère la version du serveur et la FUSIONNE dans l'état local — jamais
-   * l'inverse. Quand rien n'attendait d'être envoyé, le résultat est déjà ce que
-   * le serveur contient : on l'enregistre comme tel pour ne pas déclencher un
-   * ré-envoi en boucle à chaque notification temps réel.
-   *
-   * `announcedRev` est la révision annoncée par la notification (ligne
-   * `biz_store_meta`). Quand c'est celle qu'on connaît déjà — typiquement
-   * l'écho de NOTRE propre enregistrement — il n'y a rien à télécharger :
-   * c'est ce test qui évite de faire redescendre le blob complet vers chaque
-   * poste après chaque écriture.
+   * File de lecture. La partie à l'écran passe tout de suite — y compris
+   * pendant une longue lecture de fond, qui ne la retient jamais. Les autres
+   * parties gérées suivent une à la fois, une fois le carburant chargé.
    */
-  const pull = useCallback(async (announcedRev?: number) => {
-    if (typeof announcedRev === 'number' && announcedRev === revRef.current) return;
-    const snapshot = await loadBizStoreSnapshot();
-    if (!snapshot) return;
-    const remote = snapshot.state ? migrate(snapshot.state) : null;
-    revRef.current = snapshot.rev;
-    // Base des envois différentiels : ce que le serveur porte à CETTE révision.
-    if (remote) serverStateRef.current = remote;
-    if (!remote) return;
+  const pump = useCallback(() => {
+    if (!mounted.current) return;
+    for (const m of priorityRef.current) {
+      if (!engine.isManaged(m) || loadingSet.current.has(m) || !engine.isStale(m)) continue;
+      const wait = holdOff(m);
+      if (wait > 0) { schedulePump(wait); continue; }
+      void runLoad(m);
+    }
 
-    const wasClean = stateRef.current === lastSavedRef.current;
-    const merged = mergeBizState(stateRef.current, remote);
-    stateRef.current = merged;
-    dispatch({ type: 'REPLACE', state: merged });
-    if (wasClean) lastSavedRef.current = merged;
-    if (sessionsRef.current) dispatch({ type: 'SET_SESSIONS', sessions: sessionsRef.current });
-  }, []);
+    if (!bgAllowed.current) return;
+    // Le fond attend que la partie à l'écran soit affichée : sur un lien lent,
+    // les 5,4 Mo du Lavage préchargés en même temps ralentiraient la Cafétéria
+    // attendue — et ne servent à rien tant qu'elle ne s'ouvre pas.
+    if (priorityRef.current.some(m => engine.isManaged(m) && !engine.isLoaded(m))) return;
+    const background = backgroundRef.current
+      .filter(m => engine.isManaged(m) && !priorityRef.current.includes(m));
+    if (background.some(m => loadingSet.current.has(m))) return;
+    let staleLeft = false;
+    for (const m of background) {
+      const firstLoad = !engine.isLoaded(m);
+      const stale = !firstLoad && engine.isStale(m);
+      if (stale) staleLeft = true;
+      if (!firstLoad && !(stale && bgDue.current)) continue;
+      const wait = holdOff(m);
+      if (wait > 0) { schedulePump(wait); return; }
+      void runLoad(m);
+      return;
+    }
+    if (!staleLeft) bgDue.current = false;
+  }, [engine, holdOff, schedulePump, runLoad]);
 
-  // Premier chargement — la copie du serveur est FUSIONNÉE dans la copie locale,
-  // jamais substituée : ce qui a été saisi ici et n'est pas encore parti (produit
-  // créé juste avant un rafraîchissement, poste hors ligne) survit et repart.
+  useEffect(() => { pumpRef.current = pump; }, [pump]);
+
+  /** Une révision annoncée : la partie à l'écran est relue vite, les autres plus tard. */
+  const onRevision = useCallback(() => {
+    if (engine.staleModules(priorityRef.current).length) schedulePump(FOCUS_REFRESH_DELAY_MS);
+    if (!bgTimer.current && backgroundRef.current.some(m => engine.isLoaded(m) && engine.isStale(m))) {
+      bgTimer.current = setTimeout(() => {
+        bgTimer.current = null;
+        bgDue.current = true;
+        pumpRef.current();
+      }, BACKGROUND_REFRESH_MS);
+    }
+  }, [engine, schedulePump]);
+
+  const reload = useCallback((m: ModuleKey) => {
+    delete retryAt.current[m];
+    delete loadErrors.current[m];
+    refreshStatus();
+    pumpRef.current();
+  }, [refreshStatus]);
+
+  // Parties gérées et page affichée → ce qui se lit maintenant, et ce qui attend.
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      // Le blob et le catalogue sont lus EN MÊME TEMPS : ce sont deux sources
-      // indépendantes, et l'ouverture ne doit pas coûter deux allers-retours.
-      const [snapshot, catalogue] = await Promise.all([loadBizStoreSnapshot(), loadBizProducts()]);
-      if (cancelled) return;
-      revRef.current = snapshot?.rev ?? null;
-      const remote = snapshot?.state ? migrate(snapshot.state) : null;
-      // Base des envois différentiels, posée AVANT tout envoi : sans elle,
-      // l'envoi de démarrage repartait en complet (6,2 Mo) à chaque ouverture.
-      serverStateRef.current = remote;
+    engine.setManaged(managed);
+    const priority = isModuleWorker ? managed : focus;
+    priorityRef.current = priority;
+    backgroundRef.current = preload ? managed.filter(m => !priority.includes(m)) : [];
+    refreshStatus();
+    pump();
+    if (engine.hasPending()) {
+      if (!syncRef.current.pending) applySync({ pending: true });
+      if (!saveTimer.current) scheduleSave();
+    }
+  }, [engine, managed, focus, isModuleWorker, preload, refreshStatus, pump, applySync, scheduleSave]);
 
-      let merged = remote ? mergeBizState(stateRef.current, remote) : stateRef.current;
-      // Le catalogue de la base s'applique PAR-DESSUS : depuis que les produits
-      // ont leur propre table, c'est elle qui fait autorité. Une lecture EN
-      // ÉCHEC ne conclut rien (surtout pas « le catalogue est vide ») : on garde
-      // ce qu'on a et les écritures suivantes réessaieront.
-      if (catalogue.status === 'ok') merged = mergeRemoteProducts(merged, catalogue.products);
-      if (catalogue.status === 'missing') applyProductsSync({ relational: false });
+  // Le fond n'est chargé qu'une fois le carburant arrivé : l'ouverture de
+  // l'application ne partage plus son réseau avec les 6 Mo des parties.
+  useEffect(() => {
+    if (bgAllowed.current || appLoading) return;
+    const allow = () => {
+      if (bgAllowed.current) return;
+      bgAllowed.current = true;
+      pumpRef.current();
+    };
+    if (!appSyncing) { allow(); return; }
+    const t = setTimeout(allow, BACKGROUND_START_FALLBACK_MS);
+    return () => clearTimeout(t);
+  }, [appLoading, appSyncing]);
 
-      if (merged !== stateRef.current) {
-        stateRef.current = merged;
-        dispatch({ type: 'REPLACE', state: merged });
-      }
-      if (remote) {
-        // La copie locale n'apportait RIEN que le serveur n'ait déjà : l'état
-        // est propre, et le flush() de démarrage ci-dessous ne renverra pas le
-        // blob complet pour rien. Chaque ouverture de l'application coûtait
-        // cette écriture intégrale (~560 Ko) même sans aucun travail hors
-        // ligne à rattraper. La comparaison est textuelle : au moindre doute
-        // (ordre différent, clé en plus) elle échoue et l'envoi a lieu —
-        // c'est-à-dire l'ancien comportement, jamais moins sûr.
-        try {
-          if (JSON.stringify(merged) === JSON.stringify(remote)) lastSavedRef.current = merged;
-        } catch { /* état non sérialisable : on renvoie, comme avant */ }
-      }
-
-      // RATTRAPAGE : les fiches que ce poste a et que la base n'a pas (créées
-      // pendant une panne réseau, ou juste avant la fermeture du navigateur)
-      // repartent d'elles-mêmes, sans que personne ait à cliquer.
-      if (catalogue.status === 'ok') {
-        for (const row of productsMissingFromRemote(merged, catalogue.products)) {
-          queueProduct(row.module, row.product.id, row.product);
-        }
-      }
-
-      // The blob may carry an old copy of the sessions: the table wins.
-      if (sessionsRef.current) dispatch({ type: 'SET_SESSIONS', sessions: sessionsRef.current });
-      hydratedRef.current = true;
-      // Tout ce que le local avait en plus part maintenant vers le serveur.
-      scheduleSave(0);
-      syncSessions();
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // État partagé — une vente faite sur un autre poste apparaît ici sans
+  // rechargement, et le retour sur l'onglet sert de filet quand le temps réel
+  // est bloqué par le réseau.
+  //
+  // La notification vient de `biz_store_meta` (id + rev, quelques octets) : le
+  // blob lui-même n'est plus publié en temps réel. L'abonnement historique à
+  // `biz_store` est conservé pour les bases où la migration
+  // 2026-08-10_fast_role_lookup_and_light_biz_sync.sql n'est pas encore
+  // passée. L'écho de NOS propres enregistrements ne fait rien relire.
+  useEffect(() => {
+    const onChange = (payload: { new: unknown }) => {
+      engine.noteRev(revOf((payload.new as { rev?: unknown } | null)?.rev));
+      onRevision();
+    };
+    const unsubMeta = subscribeTable('biz_store_meta', onChange);
+    const unsubLegacy = subscribeTable('biz_store', onChange);
+    // Retour sur l'onglet : un coup d'œil à la révision seule (quelques octets).
+    const onFocus = async () => {
+      if (!MODULE_KEYS.some(m => engine.isLoaded(m))) return;
+      const peek = await peekBizStoreRevStatus();
+      if (peek.status !== 'ok' || !mounted.current) return;
+      engine.noteRev(peek.rev);
+      onRevision();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => { unsubMeta(); unsubLegacy(); window.removeEventListener('focus', onFocus); };
+  }, [engine, onRevision]);
 
   // Catalogue partagé — un produit créé ou réapprovisionné sur un autre poste
-  // arrive ici sans rechargement, et sans faire redescendre le blob complet.
+  // arrive ici sans rechargement, et sans faire relire la partie.
   //
   // Une SUPPRESSION n'est pas appliquée depuis cet évènement : c'est la pierre
   // tombale du blob qui la porte (elle seule empêche la ligne de revenir à la
@@ -865,9 +1219,9 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const onRow = (payload: { new: unknown }) => {
       const row = payload.new as { id?: string; module_key?: string; data?: BizProduct } | null;
-      if (!hydratedRef.current || !row?.id || !row?.data) return;
-      const key = row.module_key as ModuleKey;
-      if (key !== 'cafeteria' && key !== 'lavage') return;
+      if (!row?.id || !row?.data) return;
+      const key = asModuleKey(row.module_key);
+      if (!key || !engine.isLoaded(key)) return;   // arrivera avec la lecture de la partie
       applyRemoteCatalogue({
         cafeteria: [], lavage: [], [key]: [{ ...row.data, id: row.id }],
       } as Record<ModuleKey, BizProduct[]>);
@@ -876,97 +1230,64 @@ export function BizProvider({ children }: { children: React.ReactNode }) {
     // Filet quand le websocket est bloqué (réseau d'entreprise) : au retour sur
     // l'onglet, on relit le catalogue — quelques dizaines de kilo-octets.
     const onFocus = async () => {
-      if (!hydratedRef.current || !productsSyncRef.current.relational) return;
+      if (!productsSyncRef.current.relational || !MODULE_KEYS.some(m => engine.isLoaded(m))) return;
       const res = await loadBizProducts();
+      if (!mounted.current) return;
       if (res.status === 'ok') applyRemoteCatalogue(res.products);
       else if (res.status === 'missing') applyProductsSync({ relational: false });
     };
     window.addEventListener('focus', onFocus);
     return () => { unsub(); window.removeEventListener('focus', onFocus); };
-  }, [applyRemoteCatalogue, applyProductsSync]);
+  }, [engine, applyRemoteCatalogue, applyProductsSync]);
 
   // Sessions de travail — chaque poste voit en direct l'ouverture / la clôture
   // des autres employés sans jamais écraser leurs lignes.
   useEffect(() => {
-    const unsub = subscribeTable('biz_sessions', () => { syncSessions(); });
+    const unsub = subscribeTable('biz_sessions', () => { if (sessionsStarted.current) void syncSessions(); });
     // Filet quand le websocket est bloqué (réseau d'entreprise) : au retour sur
     // l'onglet, on relit la table.
-    const onFocus = () => { syncSessions(); };
+    const onFocus = () => { if (sessionsStarted.current) void syncSessions(); };
     window.addEventListener('focus', onFocus);
     return () => { unsub(); window.removeEventListener('focus', onFocus); };
   }, [syncSessions]);
 
-  // État partagé — un produit créé sur un autre poste apparaît ici sans
-  // rechargement, et le retour sur l'onglet sert de filet quand le temps réel
-  // est bloqué par le réseau.
-  //
-  // La notification vient de `biz_store_meta` (id + rev, quelques octets) : le
-  // blob lui-même n'est plus publié en temps réel. L'abonnement historique à
-  // `biz_store` est conservé pour les bases où la migration
-  // 2026-08-10_fast_role_lookup_and_light_biz_sync.sql n'est pas encore
-  // passée — il ne reçoit simplement plus rien ensuite. Dans les deux cas la
-  // révision annoncée filtre les échos de nos propres enregistrements.
+  // Fermeture / changement d'onglet : dernière chance d'envoyer — et ce qui
+  // n'aurait pas le temps de partir est gardé dans le journal du navigateur,
+  // puis rejoué au prochain démarrage.
   useEffect(() => {
-    const onChange = (payload: { new: unknown }) => {
-      if (!hydratedRef.current) return;
-      const rev = (payload.new as { rev?: unknown } | null)?.rev;
-      pull(typeof rev === 'number' ? rev : undefined);
-    };
-    const unsubMeta = subscribeTable('biz_store_meta', onChange);
-    const unsubLegacy = subscribeTable('biz_store', onChange);
-    // Retour sur l'onglet : un coup d'œil à la révision seule suffit à savoir
-    // s'il faut retélécharger — le filet reste, mais il est devenu léger.
-    const onFocus = async () => {
-      if (!hydratedRef.current) return;
-      const rev = await peekBizStoreRev();
-      pull(rev ?? undefined);
-    };
-    window.addEventListener('focus', onFocus);
-    return () => { unsubMeta(); unsubLegacy(); window.removeEventListener('focus', onFocus); };
-  }, [pull]);
-
-  // Fermeture / rafraîchissement de la page : dernière chance d'envoyer. Même si
-  // la requête n'a pas le temps de partir, la copie locale est complète et sera
-  // fusionnée au prochain démarrage — rien n'est perdu.
-  useEffect(() => {
-    const onHide = () => {
-      if (document.visibilityState !== 'hidden') return;
+    const leave = () => {
       if (productQueue.current.size) void runProductPushRef.current();
-      if (stateRef.current !== lastSavedRef.current) void runSaveRef.current();
+      if (!engine.hasPending()) return;
+      writeJournals();
+      void runSaveRef.current();
     };
-    const onPageHide = () => {
-      if (productQueue.current.size) void runProductPushRef.current();
-      if (stateRef.current !== lastSavedRef.current) void runSaveRef.current();
-    };
+    const onHide = () => { if (document.visibilityState === 'hidden') leave(); };
     document.addEventListener('visibilitychange', onHide);
-    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pagehide', leave);
     return () => {
       document.removeEventListener('visibilitychange', onHide);
-      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pagehide', leave);
     };
-  }, []);
+  }, [engine, writeJournals]);
 
-  // Toute modification est d'abord écrite dans le navigateur — de façon
-  // synchrone — puis programmée pour le serveur.
+  // Fermeture du magasin (déconnexion, changement d'utilisateur) : ce qui
+  // attend encore d'être envoyé est gardé dans le journal.
+  useEffect(() => () => { if (engine.hasPending()) writeJournals(); }, [engine, writeJournals]);
+
   useEffect(() => {
-    stateRef.current = state;
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* quota */ }
-
-    if (!hydratedRef.current) return;
-    if (state === lastSavedRef.current) return;   // rien de neuf à envoyer
-    if (!syncRef.current.pending) applySync({ pending: true });
-    scheduleSave();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state]);
-
-  useEffect(() => () => {
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    if (productTimer.current) clearTimeout(productTimer.current);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      if (productTimer.current) clearTimeout(productTimer.current);
+      if (pumpTimer.current) clearTimeout(pumpTimer.current);
+      if (bgTimer.current) clearTimeout(bgTimer.current);
+    };
   }, []);
 
   const value = useMemo(
-    () => ({ state, dispatch: dispatchSync, flush, waitFor, sync, confirmProduct, productsSync }),
-    [state, dispatchSync, flush, waitFor, sync, confirmProduct, productsSync],
+    () => ({ state, dispatch: dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload }),
+    [state, dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
@@ -1066,4 +1387,32 @@ export function useBizReset() {
   const ctx = useContext(Ctx);
   if (!ctx) throw new Error('useBizReset must be used within <BizProvider>');
   return () => ctx.dispatch({ type: 'RESET' });
+}
+
+/**
+ * Lecture d'une partie — pour ne jamais présenter une partie pas encore lue
+ * comme une partie vide (un stock « à zéro » qui n'est qu'en chargement).
+ */
+export function useBizModuleStatus(module: ModuleKey): BizModuleStatus & { retry: () => void } {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error('useBizModuleStatus must be used within <BizProvider>');
+  const status = ctx.modules[module];
+  const { reload } = ctx;
+  return useMemo(() => ({ ...status, retry: () => reload(module) }), [status, reload, module]);
+}
+
+/** Les parties qu'affiche la page courante et qui ne sont pas encore lues. */
+export function useBizFocusStatus(): { waiting: ModuleKey[]; loading: boolean; error: string | null; retry: () => void } {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error('useBizFocusStatus must be used within <BizProvider>');
+  const { focus, modules, reload } = ctx;
+  return useMemo(() => {
+    const waiting = focus.filter(m => !modules[m].loaded);
+    return {
+      waiting,
+      loading: waiting.some(m => modules[m].loading),
+      error: waiting.map(m => modules[m].error).find((e): e is string => !!e) ?? null,
+      retry: () => waiting.forEach(m => reload(m)),
+    };
+  }, [focus, modules, reload]);
 }

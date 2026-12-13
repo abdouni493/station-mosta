@@ -96,13 +96,30 @@ const asArray = (v: unknown): any[] => (Array.isArray(v) ? v : []);
  */
 function sameRow(a: unknown, b: unknown): boolean {
   if (a === b) return true;
-  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+  try {
+    if (JSON.stringify(a) === JSON.stringify(b)) return true;
+    // Même contenu, clés dans un autre ordre : Postgres (jsonb) range les clés
+    // à sa façon, l'application dans l'ordre où elle les écrit. Une ligne
+    // saisie sur ce poste puis relue du serveur était donc jugée « changée »
+    // et renvoyée après CHAQUE relecture — toutes les ventes de la journée,
+    // à chaque nouvelle vente. La comparaison à clés triées ne tourne que
+    // lorsque la première a échoué : quelques lignes, jamais tout l'état.
+    return JSON.stringify(a, sortedKeys) === JSON.stringify(b, sortedKeys);
+  } catch { return false; }
+}
+
+/** `JSON.stringify` à clés triées — mêmes règles que JSON, ordre des clés ignoré. */
+function sortedKeys(_key: string, value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(value as object).sort()) out[k] = (value as any)[k];
+  return out;
 }
 
 /** Comptes par collection, en miroir EXACT de la règle du serveur (tout tableau). */
-function countsOf(state: BizState): Record<string, Record<string, number>> {
+function countsOf(state: BizState, modules: readonly ModuleKey[] = MODULE_KEYS): Record<string, Record<string, number>> {
   const out: Record<string, Record<string, number>> = {};
-  for (const mod of MODULE_KEYS) {
+  for (const mod of modules) {
     const m = (state as any)?.[mod];
     if (!m || typeof m !== 'object') continue;
     const per: Record<string, number> = {};
@@ -117,17 +134,22 @@ function countsOf(state: BizState): Record<string, Record<string, number>> {
 /**
  * Le delta entre l'état que le serveur porte déjà (`baseline`) et celui qu'on
  * veut enregistrer (`next`). `null` ⇒ l'appelant doit faire un envoi COMPLET.
+ *
+ * `modules` limite le delta — et les comptes attendus — aux parties dont la
+ * base est connue. Une partie hors de cette liste n'est ni comparée ni
+ * envoyée : le serveur n'y touche pas, et ses comptes ne sont pas vérifiés.
  */
 export function computeBizDelta(
   baseline: BizState | null | undefined,
   next: BizState,
+  modules: readonly ModuleKey[] = MODULE_KEYS,
 ): BizDeltaPlan | null {
   if (!baseline || !next) return null;
 
   const delta: BizDelta = { upserts: {}, deletes: {}, scalars: {} };
   let rows = 0;
 
-  for (const mod of MODULE_KEYS as ModuleKey[]) {
+  for (const mod of modules) {
     const base = (baseline as any)?.[mod];
     const curr = (next as any)?.[mod];
     if (!curr || typeof curr !== 'object') return null;      // forme inattendue
@@ -192,8 +214,6 @@ export function computeBizDelta(
 
   let bytes = 0;
   try { bytes = JSON.stringify(delta).length; } catch { return null; }
-  let fullBytes = 0;
-  try { fullBytes = JSON.stringify(next).length; } catch { return null; }
 
   // Garde-fou 3 : un delta qui n'économise plus la moitié de l'envoi n'a pas
   // d'intérêt — autant tout envoyer et garder le chemin simple.
@@ -202,9 +222,28 @@ export function computeBizDelta(
   // complet ne coûte de toute façon rien (le problème mesuré portait sur
   // 6 220 ko), et ne pas brancher ailleurs sous le plancher évite que le
   // chemin suivi en production diffère de celui que les tests exercent.
-  if (fullBytes >= DELTA_WORTH_IT_FLOOR && bytes > fullBytes / 2) return null;
+  //
+  // Le poids de l'état complet n'est calculé que lorsqu'il peut changer le
+  // verdict : un delta de `bytes` octets ne peut dépasser la moitié d'un
+  // état d'au moins DELTA_WORTH_IT_FLOOR octets que si `bytes` dépasse la
+  // moitié du plancher. Sérialiser 6 Mo à CHAQUE vente pour comparer à un
+  // delta de 800 octets coûtait un gel de l'écran à chaque encaissement.
+  if (bytes > DELTA_WORTH_IT_FLOOR / 2) {
+    let fullBytes = 0;
+    try {
+      for (const mod of modules) fullBytes += JSON.stringify((next as any)?.[mod] ?? null).length;
+    } catch { return null; }
+    if (fullBytes >= DELTA_WORTH_IT_FLOOR && bytes > fullBytes / 2) return null;
+  }
 
-  return { delta, rows, bytes, counts: countsOf(next) };
+  return { delta, rows, bytes, counts: countsOf(next, modules) };
+}
+
+/** Le delta ne change RIEN : aucune ligne, aucune suppression, aucun réglage. */
+export function isEmptyDelta(plan: BizDeltaPlan): boolean {
+  return !Object.keys(plan.delta.upserts).length
+    && !Object.keys(plan.delta.deletes).length
+    && !Object.keys(plan.delta.scalars).length;
 }
 
 /**

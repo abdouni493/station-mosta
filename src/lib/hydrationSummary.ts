@@ -49,7 +49,7 @@ export interface HydrationSummary {
  * sur elle-même — rien n'est jamais masqué.
  */
 export const HYDRATION_LABELS: Record<string, string> = {
-  __startup: 'Démarrage',
+  __startup: 'Démarrage', __phase2: 'Historique (démarrage)',
   Brigades: 'Brigades', 'Brigade Assignments': 'Affectations de brigade',
   'Bank Accounts': 'Comptes bancaires', Treasury: 'Trésorerie (grand livre)',
   'Décalage History': 'Historique des décalages', 'TPE Transactions': 'Transactions TPE',
