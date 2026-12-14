@@ -7,6 +7,7 @@
  */
 import { compressImage, fileToDataUrl } from '@/src/lib/imageCompress';
 import React, { useMemo, useState } from 'react';
+import { StorageImage } from '@/src/components/StorageImage';
 import {
   Package, Printer, RefreshCw, User, Truck, Wallet, Upload, Image as ImageIcon, X, Beaker, EyeOff,
   AlertTriangle, Search, Pencil, Car, Plus, Trash2, Clock, ScanLine, Hash,
@@ -707,7 +708,7 @@ export function ProductModal({
             <div className="flex items-center gap-4 bg-slate-50 border border-slate-200 rounded-2xl p-3">
               {form.imageUrl ? (
                 <div className="relative w-20 h-20 rounded-xl overflow-hidden border border-slate-200 shrink-0 bg-white shadow-sm">
-                  <img src={form.imageUrl} alt="Aperçu" className="w-full h-full object-cover" />
+                  <StorageImage src={form.imageUrl} alt="Aperçu" className="w-full h-full object-cover" />
                   <button
                     type="button"
                     onClick={() => set('imageUrl', '')}

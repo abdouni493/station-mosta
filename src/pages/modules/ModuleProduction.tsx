@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { StorageImage } from '@/src/components/StorageImage';
 import { compressImage, fileToDataUrl } from '@/src/lib/imageCompress';
 import {
   FlaskConical, FileText, Plus, AlertTriangle, Clock, User, Eye, Trash2 as Trash, Beaker, Search, X,
@@ -568,7 +569,7 @@ function FicheForm({ moduleKey, initial, onClose }: { moduleKey: ModuleKey; init
             <div className="flex items-center gap-4 bg-slate-50 border border-slate-200 rounded-2xl p-3">
               {imageUrl ? (
                 <div className="relative w-20 h-20 rounded-xl overflow-hidden border border-slate-200 shrink-0 bg-white shadow-sm">
-                  <img src={imageUrl} alt="Aperçu" className="w-full h-full object-cover" />
+                  <StorageImage src={imageUrl} alt="Aperçu" className="w-full h-full object-cover" />
                   <button
                     type="button"
                     onClick={() => setImageUrl('')}
