@@ -40,6 +40,7 @@
  * ──────────────────────────────────────────────────────────────────────────────
  */
 import React, { useEffect, useMemo, useState } from 'react';
+import { BUCKETS, getPublicUrl } from '@/src/lib/supabase';
 import {
   ShoppingBag, Search, Plus, Minus, X, User, UserPlus, Percent, Check, Package,
   PlayCircle, StopCircle, Lock, Beaker, Layers, Wallet, AlertTriangle, Printer,
@@ -128,6 +129,53 @@ interface Source {
    * un blocage.
    */
   missing?: string[];
+}
+
+/**
+ * Adresse affichable d'une photo de produit : une URL complète ou une image
+ * intégrée telle quelle ; un simple chemin de stockage (ancien format) devient
+ * l'URL publique de son dossier.
+ */
+function imageSrc(raw?: string): string | undefined {
+  const v = (raw || '').trim();
+  if (!v) return undefined;
+  if (/^(https?:|data:|blob:)/i.test(v)) return v;
+  const [bucket, ...rest] = v.replace(/^\/+/, '').split('/');
+  return rest.length && (bucket === 'products' || bucket === BUCKETS.PRODUCT_IMAGES)
+    ? getPublicUrl(bucket, rest.join('/'))
+    : getPublicUrl('products', v);
+}
+
+/**
+ * Photo d'un produit au point de vente. Chargée paresseusement, et remplacée
+ * par l'icône si elle ne s'affiche pas (lien mort, fichier supprimé) — plus
+ * jamais d'image cassée sur la vignette.
+ */
+function ProductImage({ src, alt, fiche, small }: { src?: string; alt: string; fiche?: boolean; small?: boolean }) {
+  const url = imageSrc(src);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => { setFailed(false); }, [url]);
+  const Icon = fiche ? Beaker : Package;
+  if (small) {
+    return url && !failed ? (
+      <img src={url} alt={alt} loading="lazy" decoding="async" onError={() => setFailed(true)}
+        className="w-8 h-8 rounded-md object-cover border border-slate-200/60 bg-slate-100 flex-shrink-0" />
+    ) : (
+      <span className="w-8 h-8 rounded-md bg-gradient-to-br from-[#003087]/10 to-[#FFB800]/10 flex items-center justify-center flex-shrink-0">
+        <Icon className="w-4 h-4 text-[#003087]" />
+      </span>
+    );
+  }
+  return url && !failed ? (
+    <div className="w-full h-20 rounded-lg overflow-hidden mb-1.5 relative bg-slate-100 border border-slate-200/60 shadow-inner">
+      <img src={url} alt={alt} loading="lazy" decoding="async" onError={() => setFailed(true)}
+        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+    </div>
+  ) : (
+    <div className="w-full h-12 rounded-lg bg-gradient-to-br from-[#003087]/10 to-[#FFB800]/10 flex items-center justify-center mb-1.5">
+      <Icon className="w-5 h-5 text-[#003087]" />
+    </div>
+  );
 }
 
 export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
@@ -817,6 +865,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
                   title="Ajouter au panier">
                   <td className="table-cell">
                     <div className="font-bold text-slate-700 flex items-center gap-1.5">
+                      <ProductImage src={s.imageUrl} alt={s.name} fiche={s.kind === 'fiche'} small />
                       {s.name}
                       {s.kind === 'fiche' && <Badge tone="primary">Vente rapide</Badge>}
                       {s.detail && <Badge tone="info">Au détail</Badge>}
@@ -878,15 +927,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
                     <Star className={`w-3 h-3 ${isPinned(s) ? 'fill-white' : ''}`} />
                   </button>
                   <div>
-                    {s.imageUrl ? (
-                      <div className="w-full h-20 rounded-lg overflow-hidden mb-1.5 relative bg-slate-100 border border-slate-200/60 shadow-inner">
-                        <img src={s.imageUrl} alt={s.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
-                      </div>
-                    ) : (
-                      <div className="w-full h-12 rounded-lg bg-gradient-to-br from-[#003087]/10 to-[#FFB800]/10 flex items-center justify-center mb-1.5">
-                        {s.kind === 'fiche' ? <Beaker className="w-5 h-5 text-[#003087]" /> : <Package className="w-5 h-5 text-[#003087]" />}
-                      </div>
-                    )}
+                    <ProductImage src={s.imageUrl} alt={s.name} fiche={s.kind === 'fiche'} />
                     <p className="font-bold text-slate-700 text-xs leading-tight line-clamp-2">{s.name}</p>
                     {/* Ce qui a fait sortir la vignette. Un rayon de pièces
                         détachées compte dix filtres qui portent presque le même
