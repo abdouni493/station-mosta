@@ -45,6 +45,7 @@ import {
   ShoppingBag, Search, Plus, Minus, X, User, UserPlus, Percent, Check, Package,
   PlayCircle, StopCircle, Lock, Beaker, Layers, Wallet, AlertTriangle, Printer,
   Star, ArrowUp, ArrowDown, ListOrdered, Zap, Users, Monitor, MonitorOff, ScanLine,
+  ChevronUp, ChevronDown,
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { newId, matchesSearch } from '@/src/lib/utils';
@@ -160,6 +161,54 @@ function ProductImage({ src, alt, fiche, small }: { src?: string; alt: string; f
   ) : icon;
 }
 
+/**
+ * Vignette du point de vente de la CAFÉTÉRIA : la photo, le nom et le prix —
+ * rien d'autre. Ce sont les touches de la caisse : plus elles sont épurées,
+ * plus il en tient sur une ligne et plus le caissier vise vite.
+ */
+function CafeTile({ s, pinned, onAdd, onTogglePin }: {
+  key?: React.Key;
+  s: Source; pinned: boolean; onAdd: () => void; onTogglePin: () => void;
+}) {
+  const Icon = s.kind === 'fiche' ? Beaker : Package;
+  const icon = (
+    <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#003087]/10 to-[#FFB800]/15">
+      <Icon className="w-7 h-7 text-[#003087]/70" />
+    </div>
+  );
+  return (
+    <div role="button" tabIndex={0} title={s.name}
+      onClick={onAdd}
+      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onAdd(); } }}
+      className={`group relative flex flex-col overflow-hidden rounded-xl bg-white border cursor-pointer select-none
+        shadow-sm transition-all duration-150 hover:shadow-md hover:-translate-y-0.5 active:scale-[0.97]
+        focus:outline-none focus-visible:ring-2 focus-visible:ring-[#003087]
+        ${pinned ? 'border-[#FFB800] ring-2 ring-[#FFB800]/60' : 'border-slate-200/80 hover:border-[#003087]/40'}`}>
+      <div className="aspect-[4/3] w-full bg-slate-100 overflow-hidden">
+        {s.imageUrl ? (
+          <StorageImage src={s.imageUrl} alt={s.name} loading="lazy" decoding="async" fallback={icon}
+            className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105" />
+        ) : icon}
+      </div>
+      <div className="flex flex-1 flex-col justify-between gap-1 px-2 pt-1.5 pb-2">
+        <p className="text-[12px] font-bold leading-tight text-slate-700 line-clamp-2 min-h-[2.1em]">{s.name}</p>
+        <p className="text-[13px] font-black tabular-nums text-[#002d87] leading-none">
+          {money(s.price)}{s.detail ? <span className="text-[9px] font-bold">/{s.detailUnit}</span> : null}
+        </p>
+      </div>
+      {/* Accès rapide — n'apparaît qu'au survol (ou épinglé). */}
+      <button type="button" onClick={e => { e.stopPropagation(); onTogglePin(); }}
+        title={pinned ? "Retirer de l'accès rapide" : "Épingler en accès rapide"}
+        className={`absolute top-1 right-1 z-10 w-6 h-6 rounded-lg flex items-center justify-center border transition-opacity
+          ${pinned
+            ? 'bg-[#FFB800] border-[#FFB800] text-white'
+            : 'bg-white/90 border-slate-200 text-slate-400 hover:text-[#FFB800] opacity-0 group-hover:opacity-100 focus:opacity-100'}`}>
+        <Star className={`w-3 h-3 ${pinned ? 'fill-white' : ''}`} />
+      </button>
+    </div>
+  );
+}
+
 export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
   const cfg = MODULES[moduleKey];
   const biz = useBiz(moduleKey);
@@ -181,6 +230,21 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
    * seule elle cherche par référence ou par véhicule.
    */
   const isLavage = moduleKey === 'lavage';
+  /**
+   * Cafétéria : mise en page « caisse rapide » — vignettes épurées, panier
+   * plus étroit, et un en-tête que le caissier peut replier pour ne garder que
+   * la recherche et laisser toute la hauteur aux produits.
+   */
+  const isCafe = moduleKey === 'cafeteria';
+  const [compactPref, setCompactPref] = useState<boolean>(() => {
+    try { return localStorage.getItem('pos.cafeteria.compact') === '1'; } catch { return false; }
+  });
+  const collapsed = isCafe && compactPref;
+  const toggleCollapsed = () => setCompactPref(v => {
+    const next = !v;
+    try { localStorage.setItem('pos.cafeteria.compact', next ? '1' : '0'); } catch { /* stockage indisponible */ }
+    return next;
+  });
 
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('all');
@@ -675,7 +739,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
 
   return (
     <div ref={posRootRef} className="space-y-4 animate-fade-in">
-      <PageHeader icon={ShoppingBag} title="Point de vente" subtitle={`${cfg.label} — caisse & encaissement`}
+      {!collapsed && <PageHeader icon={ShoppingBag} title="Point de vente" subtitle={`${cfg.label} — caisse & encaissement`}
         actions={<div className="flex items-center gap-2 flex-wrap">
           {/* Afficheur client — la fenêtre à poser sur le petit second écran du
               poste tout-en-un. Elle ne peut s'ouvrir que sur un clic : le
@@ -704,7 +768,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
               <PlayCircle className="w-4 h-4" /> Ouvrir ma session
             </button>
           )}
-        </div>} />
+        </div>} />}
 
       {/* Session gate — l'employé ouvre SA session ; celle d'un collègue restée
           ouverte ne le concerne pas et ne l'empêche pas de travailler. */}
@@ -726,7 +790,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
         </div>
       )}
 
-      {mySession && (
+      {mySession && !collapsed && (
         <div className={`card-glass p-4 grid grid-cols-2 gap-3 ${isAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}>
           <div><p className="text-[10px] uppercase font-bold text-slate-400">Employé</p><p className="font-black text-slate-700 text-sm">{mySession.workerName}</p></div>
           <div><p className="text-[10px] uppercase font-bold text-slate-400">Ouverte le</p><p className="font-black text-slate-700 text-sm">{new Date(mySession.openedAt).toLocaleString('fr-DZ')}</p></div>
@@ -740,7 +804,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
       {/* Les autres caisses ouvertes — information de supervision réservée à
           l'administrateur : un employé n'a rien à savoir de la caisse d'un autre
           et ne peut de toute façon pas y toucher. */}
-      {isAdmin && otherOpen.length > 0 && (
+      {isAdmin && otherOpen.length > 0 && !collapsed && (
         <div className="card-glass p-3 flex flex-wrap items-center gap-2">
           <span className="text-[11px] font-black uppercase text-slate-400 flex items-center gap-1.5">
             <Users className="w-3.5 h-3.5" /> Autres caisses ouvertes
@@ -762,10 +826,12 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
           sans jamais perdre de vue le panier ni le bouton « Valider la vente »,
           qui restent épinglés à droite. Sous `lg`, tout revient au fil normal de
           la page (le panier passe sous la grille), comme avant. */}
-      <div className={`grid grid-cols-1 lg:grid-cols-3 gap-4 lg:h-[calc(100vh-14rem)] lg:min-h-[480px] ${mySession ? '' : 'opacity-50 pointer-events-none'}`}>
+      <div className={`grid grid-cols-1 lg:min-h-[480px] ${isCafe
+          ? `gap-3 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] ${collapsed ? 'lg:h-[calc(100vh-5.5rem)]' : 'lg:h-[calc(100vh-14rem)]'}`
+          : 'gap-4 lg:grid-cols-3 lg:h-[calc(100vh-14rem)]'} ${mySession ? '' : 'opacity-50 pointer-events-none'}`}>
         {/* Catalogue — la seule colonne qui défile avec les produits */}
-        <div className="lg:col-span-2 lg:min-h-0 lg:overflow-y-auto custom-scrollbar lg:pr-2 space-y-4">
-          <div className="card-glass p-3 flex flex-wrap items-center gap-3">
+        <div className={`lg:min-h-0 lg:overflow-y-auto custom-scrollbar lg:pr-2 ${isCafe ? 'space-y-3' : 'lg:col-span-2 space-y-4'}`}>
+          <div className={`card-glass p-3 flex flex-wrap items-center gap-3 ${isCafe ? 'lg:sticky lg:top-0 z-20 !bg-white/95 backdrop-blur shadow-sm' : ''}`}>
             <div className="relative flex-1 min-w-[200px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input ref={searchRef} value={search} onChange={e => setSearch(e.target.value)}
@@ -786,23 +852,37 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
             </div>
             {/* Scanner : le code lu tombe DIRECTEMENT dans le panier. La fenêtre
                 reste ouverte pour enchaîner les articles d'un même client. */}
+            {!collapsed && (<>
             <button className="btn-primary shrink-0" onClick={() => { setScanNote(''); setScanning(true); }}
               title="Scanner un code-barres avec la caméra et l'ajouter au panier">
               <ScanLine className="w-4 h-4" /> Scanner
             </button>
-            <Select value={category} onChange={e => setCategory(e.target.value)} className="!w-auto min-w-[170px]">
-              <option value="all">Toutes catégories</option>
-              {categories.map(c => <option key={c} value={c}>{c}</option>)}
-            </Select>
+            {/* La cafétéria a déjà ses catégories en pastilles juste dessous. */}
+            {!isCafe && (
+              <Select value={category} onChange={e => setCategory(e.target.value)} className="!w-auto min-w-[170px]">
+                <option value="all">Toutes catégories</option>
+                {categories.map(c => <option key={c} value={c}>{c}</option>)}
+              </Select>
+            )}
             <button className="btn-secondary shrink-0" onClick={() => setShowOrganize(true)}
               title="Choisir et ordonner les produits affichés en tête de la grille">
-              <ListOrdered className="w-4 h-4" /> Organiser l'affichage
+              <ListOrdered className="w-4 h-4" /> <span className={isCafe ? 'hidden 2xl:inline' : ''}>Organiser l'affichage</span>
             </button>
-            <div className="ml-auto"><ViewToggle view={view} onChange={setView} /></div>
+            <div className={isCafe ? '' : 'ml-auto'}><ViewToggle view={view} onChange={setView} /></div>
+            </>)}
+            {isCafe && (
+              <button type="button" onClick={toggleCollapsed}
+                className={`shrink-0 h-10 px-3 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-colors
+                  ${collapsed ? 'bg-[#003087] border-[#003087] text-white hover:bg-[#002d87]' : 'bg-white border-slate-200 text-slate-500 hover:text-[#003087] hover:border-[#003087]/40'}`}
+                title={collapsed ? "Afficher l'en-tête, la session et les catégories" : "Masquer l'en-tête — ne garder que la recherche"}>
+                {collapsed ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                <span className="hidden sm:inline">{collapsed ? 'Afficher' : 'Masquer'}</span>
+              </button>
+            )}
           </div>
 
           {/* Category chips */}
-          {categories.length > 0 && (
+          {categories.length > 0 && !collapsed && (
             <div className="flex flex-wrap gap-1.5">
               <button onClick={() => setCategory('all')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold ${category === 'all' ? 'bg-[#003087] text-white' : 'bg-slate-100 text-slate-500'}`}>
@@ -817,7 +897,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
             </div>
           )}
 
-          {pinned.length > 0 && (
+          {pinned.length > 0 && !isCafe && (
             <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
               <Zap className="w-3.5 h-3.5 text-[#FFB800]" />
               {pinned.length} produit(s) en accès rapide — ils s'affichent en tête de la grille.
@@ -892,6 +972,13 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
                 </tr>
               ))}
             </Table>
+          ) : isCafe ? (
+            <div className="grid gap-2 grid-cols-[repeat(auto-fill,minmax(108px,1fr))] sm:grid-cols-[repeat(auto-fill,minmax(118px,1fr))] lg:pb-2">
+              {filtered.map(s => (
+                <CafeTile key={`${s.kind}-${s.id}`} s={s} pinned={isPinned(s)}
+                  onAdd={() => addToCart(s)} onTogglePin={() => togglePin(s)} />
+              ))}
+            </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2.5">
               {filtered.map(s => (
@@ -965,8 +1052,8 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
         </div>
 
         {/* Panier & encaissement — épinglé : il ne défile jamais avec les produits */}
-        <div className="lg:min-h-0 lg:overflow-y-auto custom-scrollbar space-y-4 lg:pb-1">
-          <div className="card-glass p-4">
+        <div className={`lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain custom-scrollbar lg:pb-1 ${isCafe ? 'space-y-3 lg:pr-1' : 'space-y-4'}`}>
+          <div className={`card-glass ${isCafe ? 'p-3' : 'p-4'}`}>
             <div className="mb-3">
               <div className="flex gap-2 mb-2">
                 <button onClick={() => setPassage(true)} className={`flex-1 py-2 rounded-xl text-xs font-bold ${passage ? 'bg-[#003087] text-white' : 'bg-slate-100 text-slate-500'}`}>Client de passage</button>
@@ -983,7 +1070,13 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
               )}
             </div>
 
-            <div className="space-y-2 max-h-[280px] overflow-y-auto custom-scrollbar">
+            {isCafe && cart.length > 0 && (
+              <div className="flex items-center justify-between mb-2 text-[11px] font-black uppercase text-slate-400">
+                <span>Panier</span>
+                <span className="tabular-nums">{cart.length} ligne(s)</span>
+              </div>
+            )}
+            <div className={`space-y-2 overflow-y-auto custom-scrollbar ${isCafe ? 'max-h-[38vh]' : 'max-h-[280px]'}`}>
               {cart.length === 0 ? <p className="text-center text-slate-400 text-sm py-6">Panier vide</p> : cart.map(l => (
                 <div key={l.id} className={`flex items-center gap-2 rounded-xl p-2 ${shortOf(l) > 0 ? 'bg-amber-50 border border-amber-200' : 'bg-slate-50'}`}>
                   <div className="flex-1 min-w-0">
@@ -1016,7 +1109,7 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
             </div>
           </div>
 
-          <div className="card-glass p-4 space-y-3">
+          <div className={`card-glass space-y-3 ${isCafe ? 'p-3' : 'p-4'}`}>
             <div className="flex items-center justify-between text-sm"><span className="text-slate-400">Sous-total</span><span className="font-bold tabular-nums">{money(subtotal)}</span></div>
 
             {/* Remise — en pourcentage ou en montant fixe */}
