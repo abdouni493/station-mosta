@@ -2025,28 +2025,65 @@ export function printSaleInvoice(opts: {
   const s = opts.sale;
   const fmt = (n: number) => `${dz(n)} DA`;
   const articles = s.items.length;
-  printInvoice({
-    title: opts.title || 'Facture de vente', ref: s.ref, date: s.date,
-    station: opts.station,
-    party: { label: 'Client', name: s.clientName || 'Client de passage', phone: opts.client?.phone, address: opts.client?.address },
-    info: [
-      { label: 'Caissier', value: s.workerName || s.createdBy || '' },
-      { label: 'Session', value: opts.sessionRef || '' },
-      { label: 'Statut', value: s.status || (s.rest > 0 ? 'crédit' : 'payée') },
-      { label: 'Articles', value: articles > 1 ? `${articles} articles` : '' },
-    ],
-    items: s.items.map(i => ({
-      name: i.productName,
-      qty: i.detailQty ? `${i.detailQty} ${i.detailUnit || ''}`.trim() : i.qty,
-      unitPrice: i.unitPrice, total: i.total ?? i.qty * i.unitPrice,
-    })),
-    subtotal: s.reduction ? s.subtotal : undefined,
-    reduction: s.reduction || undefined,
-    total: s.total, paid: s.paid, rest: s.rest,
-    payments: [{ label: 'Espèces', amount: s.paid }],
-    notes: s.notes,
-    footerNote: s.reduction
-      ? `Remise accordée : ${s.discountType === 'percent' ? `${s.discountValue}%` : fmt(s.reduction)}`
-      : undefined,
-  });
+  const st = opts.station || {};
+  const stationName = st.name || 'Station';
+  const info = [
+    ['Caissier', s.workerName || s.createdBy || ''],
+    ['Session', opts.sessionRef || ''],
+  ].filter(([, v]) => v);
+  const rows = s.items.map(i => {
+    const qty = i.detailQty ? `${i.detailQty} ${i.detailUnit || ''}`.trim() : String(i.qty);
+    const tot = i.total ?? i.qty * i.unitPrice;
+    return `<tr><td colspan="3" class="nm">${esc(i.productName)}</td></tr>
+      <tr><td>${esc(qty)} x ${dz(i.unitPrice)}</td><td></td><td class="r b">${dz(tot)}</td></tr>`;
+  }).join('');
+  const line = (l: string, v: string, cls = '') => `<div class="ln ${cls}"><span>${esc(l)}</span><span>${v}</span></div>`;
+  const d = new Date(s.date);
+  const win = window.open('', '_blank', 'width=380,height=700');
+  if (!win) return;
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(opts.title || 'Facture de vente')} ${esc(s.ref)}</title>
+  <style>
+    @page { size: 80mm auto; margin: 2mm; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body { width: 76mm; font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #000; padding: 2mm; }
+    .c { text-align: center; } .r { text-align: right; } .b { font-weight: 700; }
+    h1 { font-size: 16px; margin: 2px 0; } h2 { font-size: 14px; margin: 4px 0 0; }
+    .muted { font-size: 11px; margin: 1px 0; }
+    hr { border: 0; border-top: 1px dashed #000; margin: 6px 0; }
+    hr.solid { border-top: 2px solid #000; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    td { padding: 1px 0; vertical-align: top; word-wrap: break-word; }
+    td.nm { font-weight: 700; padding-top: 4px; }
+    .ln { display: flex; justify-content: space-between; padding: 1px 0; }
+    .tot { font-size: 15px; font-weight: 700; border-top: 1px solid #000; margin-top: 3px; padding-top: 3px; }
+    img { width: 40px; height: 40px; object-fit: cover; }
+  </style></head><body>
+    <div class="c">
+      ${st.logoUrl ? `<img src="${esc(st.logoUrl)}" alt="">` : ''}
+      <h1>${esc(stationName)}</h1>
+      ${st.address ? `<p class="muted">${esc(st.address)}</p>` : ''}
+      ${st.phone ? `<p class="muted">Tél: ${esc(st.phone)}</p>` : ''}
+      ${(st.fiscalId || st.rc) ? `<p class="muted">${st.fiscalId ? `NIF: ${esc(st.fiscalId)}` : ''}${st.fiscalId && st.rc ? ' • ' : ''}${st.rc ? `RC: ${esc(st.rc)}` : ''}</p>` : ''}
+      <h2>${esc(opts.title || 'Facture de vente')}</h2>
+      <p class="muted b">${esc(s.ref)}</p>
+      <p class="muted">${isNaN(d.getTime()) ? esc(s.date) : d.toLocaleString('fr-DZ')}</p>
+    </div>
+    <hr class="solid">
+    ${line('Client', esc(s.clientName || 'Client de passage'), 'b')}
+    ${opts.client?.phone ? line('Tél', esc(opts.client.phone)) : ''}
+    ${info.map(([l, v]) => line(l, esc(v))).join('')}
+    <hr>
+    <table>${rows || '<tr><td>Aucune ligne</td></tr>'}</table>
+    <hr>
+    ${s.reduction ? line('Sous-total', dz(s.subtotal)) + line('Remise' + (s.discountType === 'percent' ? ` (${s.discountValue}%)` : ''), '- ' + dz(s.reduction)) : ''}
+    ${line('TOTAL', fmt(s.total), 'tot')}
+    ${line('Payé', fmt(s.paid))}
+    ${s.rest > 0 ? line('Reste', fmt(s.rest), 'b') : ''}
+    ${s.notes ? `<hr><p class="muted">${esc(s.notes)}</p>` : ''}
+    <hr>
+    <p class="c muted">Merci de votre visite — ${esc(stationName)}</p>
+    <script>window.onload=()=>{window.print();setTimeout(()=>window.close(),300)}</script>
+  </body></html>`);
+  win.document.close();
 }
