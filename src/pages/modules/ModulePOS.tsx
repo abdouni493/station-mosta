@@ -60,7 +60,7 @@ import { useBizPermission, useAppState } from '@/src/store/AppContext';
 import { useBizSessions } from '@/src/hooks/useBizSessions';
 import { PageHeader, Badge, Select, Field, Input, Textarea, Modal, money, formatDate, ViewToggle, Table } from '@/src/components/biz/Kit';
 import { useCustomerDisplay, CustomerDisplayState } from '@/src/components/biz/CustomerDisplay';
-import { ContactModal, printInvoice, AskPrintModal, stationFromSettings } from './_shared';
+import { ContactModal, printSaleInvoice, AskPrintModal, stationFromSettings } from './_shared';
 import BarcodeScannerModal from '@/src/components/BarcodeScannerModal';
 
 type LineKind = 'comptoir' | 'product' | 'fiche';
@@ -667,25 +667,9 @@ export default function ModulePOS({ moduleKey }: { moduleKey: ModuleKey }) {
 
   const doPrint = (sale: BizSale) => {
     const client = clients.find(c => c.id === sale.clientId);
-    printInvoice({
-      title: 'Facture de vente', ref: sale.ref, date: sale.date,
-      station: stationFromSettings(settings),
-      party: { label: 'Client', name: sale.clientName, phone: client?.phone, address: client?.address },
-      info: [
-        { label: 'Caissier', value: sale.workerName || '' },
-        { label: 'Session', value: mySession?.ref || '' },
-      ],
-      items: sale.items.map(i => ({
-        name: i.productName,
-        qty: i.detailQty ? `${i.detailQty} ${i.detailUnit || ''}`.trim() : i.qty,
-        unitPrice: i.unitPrice, total: i.total ?? i.qty * i.unitPrice,
-      })),
-      subtotal: sale.subtotal, reduction: sale.reduction,
-      total: sale.total, paid: sale.paid, rest: sale.rest,
-      payments: [{ label: 'Espèces', amount: sale.paid }],
-      footerNote: sale.reduction
-        ? `Remise accordée : ${sale.discountType === 'percent' ? `${sale.discountValue}%` : money(sale.reduction)}`
-        : undefined,
+    printSaleInvoice({
+      sale: sale as any, station: stationFromSettings(settings),
+      client, sessionRef: mySession?.ref,
     });
     biz.update('sales', { ...sale, printedAt: new Date().toISOString() });
   };

@@ -21,7 +21,7 @@ import {
   formatDate, formatDateTime, formatTime,
   PeriodFilter, Period, inPeriod,
 } from '@/src/components/biz/Kit';
-import { PayDebtModal, PayDebtMeta, withPayment, seedPayments, printInvoice, stationFromSettings } from './_shared';
+import { PayDebtModal, PayDebtMeta, withPayment, seedPayments, printInvoice, printSaleInvoice, stationFromSettings } from './_shared';
 
 /** Ventes affichées d'un coup ; « Voir plus » en ajoute autant. */
 const PAGE_SIZE = 100;
@@ -267,22 +267,10 @@ export default function ModuleSales({ moduleKey }: { moduleKey: ModuleKey }) {
               <div className="rounded-xl bg-emerald-50 p-3 text-center"><p className="text-[10px] uppercase font-bold text-slate-400">Payé</p><p className="font-black text-emerald-600 tabular-nums text-sm">{money(viewing.paid)}</p></div>
               <div className="rounded-xl bg-red-50 p-3 text-center"><p className="text-[10px] uppercase font-bold text-slate-400">Reste</p><p className="font-black text-red-600 tabular-nums text-sm">{money(viewing.rest)}</p></div>
             </div>
-            <div className="flex justify-end"><button className="btn-outline" onClick={() => printInvoice({
-              title: 'Facture de vente', ref: viewing.ref, date: viewing.date,
-              station: stationFromSettings(settings),
-              party: { label: 'Client', name: viewing.clientName, phone: clients.find(c => c.id === viewing.clientId)?.phone },
-              info: [
-                { label: 'Caissier', value: viewing.workerName || viewing.createdBy || '' },
-                { label: 'État', value: viewing.status },
-              ],
-              items: viewing.items.map(i => ({
-                name: i.productName,
-                qty: i.detailQty ? `${i.detailQty} ${i.detailUnit || ''}`.trim() : i.qty,
-                unitPrice: i.unitPrice, total: i.total ?? i.qty * i.unitPrice,
-              })),
-              subtotal: viewing.subtotal, reduction: viewing.reduction,
-              total: viewing.total, paid: viewing.paid, rest: viewing.rest,
-              payments: [{ label: 'Espèces', amount: viewing.paid }],
+            <div className="flex justify-end"><button className="btn-outline" onClick={() => printSaleInvoice({
+              sale: viewing as any, station: stationFromSettings(settings),
+              client: clients.find(c => c.id === viewing.clientId),
+              sessionRef: (biz.state as any).sessions?.find?.((x: any) => x.id === (viewing as any).sessionId)?.ref,
             })}><Receipt className="w-4 h-4" /> Imprimer</button></div>
           </div>
         )}

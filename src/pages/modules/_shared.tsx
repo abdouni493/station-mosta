@@ -2002,3 +2002,51 @@ export function stationFromSettings(settings: any): PrintStation {
     rc: settings?.rc,
   };
 }
+
+/**
+ * Facture de vente (Cafétéria / point de vente) — même gabarit, mêmes
+ * dimensions et même structure que la facture d'intervention Lavage :
+ * client, grille d'informations à 2 colonnes, lignes, sous-total seulement
+ * quand une remise existe, détail du paiement, note de remise en pied.
+ */
+export function printSaleInvoice(opts: {
+  sale: {
+    ref: string; date: string; clientName: string; clientId?: string;
+    workerName?: string; createdBy?: string; status?: string;
+    items: { productName: string; qty: number; unitPrice: number; total?: number; detailQty?: number; detailUnit?: string }[];
+    subtotal: number; reduction: number; total: number; paid: number; rest: number;
+    discountType?: string; discountValue?: number; notes?: string;
+  };
+  station: PrintStation;
+  client?: { phone?: string; address?: string };
+  sessionRef?: string;
+  title?: string;
+}) {
+  const s = opts.sale;
+  const fmt = (n: number) => `${dz(n)} DA`;
+  const articles = s.items.length;
+  printInvoice({
+    title: opts.title || 'Facture de vente', ref: s.ref, date: s.date,
+    station: opts.station,
+    party: { label: 'Client', name: s.clientName || 'Client de passage', phone: opts.client?.phone, address: opts.client?.address },
+    info: [
+      { label: 'Caissier', value: s.workerName || s.createdBy || '' },
+      { label: 'Session', value: opts.sessionRef || '' },
+      { label: 'Statut', value: s.status || (s.rest > 0 ? 'crédit' : 'payée') },
+      { label: 'Articles', value: articles > 1 ? `${articles} articles` : '' },
+    ],
+    items: s.items.map(i => ({
+      name: i.productName,
+      qty: i.detailQty ? `${i.detailQty} ${i.detailUnit || ''}`.trim() : i.qty,
+      unitPrice: i.unitPrice, total: i.total ?? i.qty * i.unitPrice,
+    })),
+    subtotal: s.reduction ? s.subtotal : undefined,
+    reduction: s.reduction || undefined,
+    total: s.total, paid: s.paid, rest: s.rest,
+    payments: [{ label: 'Espèces', amount: s.paid }],
+    notes: s.notes,
+    footerNote: s.reduction
+      ? `Remise accordée : ${s.discountType === 'percent' ? `${s.discountValue}%` : fmt(s.reduction)}`
+      : undefined,
+  });
+}
