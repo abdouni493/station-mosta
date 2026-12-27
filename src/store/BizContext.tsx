@@ -106,7 +106,19 @@ const LOAD_RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000];
 const FOCUS_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 15_000];
 
 /** Pages qui affichent les DEUX parties. */
-const ALL_PARTS_ROUTES = ['/expenses', '/caisse-generale', '/general-reports'];
+const ALL_PARTS_ROUTES = ['/expenses', '/caisse-generale'];
+/** Rapports du seul carburant : ils n'affichent aucune des deux parties. */
+const FUEL_REPORT_ROUTES = ['/reports', '/daily-report'];
+/**
+ * Écrans de RAPPORTS : ils s'ouvrent vides et ne lisent leurs parties qu'au clic
+ * sur « Générer » (`useBizReportLoader`). Tant qu'on y est, rien d'autre n'est
+ * téléchargé — ni préchargement de fond, ni relecture à chaque vente d'un autre
+ * poste : le réseau est réservé à ce que l'utilisateur a demandé.
+ */
+export function isReportRoute(pathname: string): boolean {
+  const p = pathname.replace(/\/+$/, '');
+  return FUEL_REPORT_ROUTES.includes(p) || p === '/general-reports' || MODULE_KEYS.some(m => p === `${MODULES[m].base}/reports`);
+}
 /** Profils du carburant : aucun de leurs écrans permanents ne lit les parties. */
 const FUEL_ONLY_ROLES = new Set(['pompiste', 'chef_brigade', 'magasin']);
 
@@ -480,6 +492,7 @@ function asModuleKey(v: unknown): ModuleKey | null {
 
 /** Parties qu'affiche la page `pathname`. */
 export function focusModulesFor(pathname: string): ModuleKey[] {
+  if (isReportRoute(pathname)) return [];
   const p = pathname.replace(/\/+$/, '') || '/';
   const under = (base: string) => p === base || p.startsWith(`${base}/`);
   for (const m of MODULE_KEYS) if (under(MODULES[m].base)) return [m];
@@ -565,6 +578,8 @@ interface BizContextValue {
   focus: ModuleKey[];
   /** Relance tout de suite la lecture d'une partie (bouton « Réessayer »). */
   reload: (module: ModuleKey) => void;
+  /** Lit, à la demande, les parties d'un rapport (rien si elles sont à jour). */
+  loadForReport: (modules: readonly ModuleKey[]) => Promise<{ ready: boolean; error: string | null }>;
 }
 const Ctx = createContext<BizContextValue | null>(null);
 
@@ -600,6 +615,8 @@ export function BizProvider({ children, userRole }: { children: React.ReactNode;
   );
   const focusKey = focusModulesFor(pathname).filter(m => managed.includes(m)).join(',');
   const focus = useMemo(() => (focusKey ? focusKey.split(',') as ModuleKey[] : []), [focusKey]);
+  /** Écran de rapports : rien ne se lit tout seul (voir `isReportRoute`). */
+  const onReport = isReportRoute(pathname);
   /** Profils dont un écran permanent (alertes, pastilles du menu) lit les parties. */
   const preload = !isModuleWorker && !FUEL_ONLY_ROLES.has(userRole ?? '');
 
@@ -1154,19 +1171,37 @@ export function BizProvider({ children, userRole }: { children: React.ReactNode;
     pumpRef.current();
   }, [refreshStatus]);
 
+  /**
+   * « Générer » : la révision du serveur d'abord (quelques octets), puis une
+   * lecture des SEULES parties demandées, et seulement si elles ont changé.
+   */
+  const loadForReport = useCallback(async (wanted: readonly ModuleKey[]) => {
+    const parts = wanted.filter(m => engine.isManaged(m));
+    let error: string | null = null;
+    if (parts.some(m => engine.isLoaded(m))) {
+      const peek = await peekBizStoreRevStatus();
+      if (peek.status === 'ok') engine.noteRev(peek.rev);
+      else if (peek.status === 'error') error = readableBizError(peek.error);
+    }
+    const stale = engine.staleModules(parts);
+    await Promise.all(stale.map(m => runLoad(m)));
+    error = stale.map(m => loadErrors.current[m]).find(Boolean) ?? error;
+    return { ready: parts.every(m => engine.isLoaded(m)), error };
+  }, [engine, runLoad]);
+
   // Parties gérées et page affichée → ce qui se lit maintenant, et ce qui attend.
   useEffect(() => {
     engine.setManaged(managed);
-    const priority = isModuleWorker ? managed : focus;
+    const priority = onReport ? [] : isModuleWorker ? managed : focus;
     priorityRef.current = priority;
-    backgroundRef.current = preload ? managed.filter(m => !priority.includes(m)) : [];
+    backgroundRef.current = preload && !onReport ? managed.filter(m => !priority.includes(m)) : [];
     refreshStatus();
     pump();
     if (engine.hasPending()) {
       if (!syncRef.current.pending) applySync({ pending: true });
       if (!saveTimer.current) scheduleSave();
     }
-  }, [engine, managed, focus, isModuleWorker, preload, refreshStatus, pump, applySync, scheduleSave]);
+  }, [engine, managed, focus, isModuleWorker, preload, onReport, refreshStatus, pump, applySync, scheduleSave]);
 
   // Le fond n'est chargé qu'une fois le carburant arrivé : l'ouverture de
   // l'application ne partage plus son réseau avec les 6 Mo des parties.
@@ -1286,8 +1321,8 @@ export function BizProvider({ children, userRole }: { children: React.ReactNode;
   }, []);
 
   const value = useMemo(
-    () => ({ state, dispatch: dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload }),
-    [state, dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload],
+    () => ({ state, dispatch: dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload, loadForReport }),
+    [state, dispatchSync, flush, waitFor, sync, confirmProduct, productsSync, modules, focus, reload, loadForReport],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
@@ -1399,6 +1434,13 @@ export function useBizModuleStatus(module: ModuleKey): BizModuleStatus & { retry
   const status = ctx.modules[module];
   const { reload } = ctx;
   return useMemo(() => ({ ...status, retry: () => reload(module) }), [status, reload, module]);
+}
+
+/** Lecture à la demande des écrans de rapports, et l'état de chaque partie. */
+export function useBizReportLoader() {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error('useBizReportLoader must be used within <BizProvider>');
+  return { modules: ctx.modules, loadForReport: ctx.loadForReport };
 }
 
 /** Les parties qu'affiche la page courante et qui ne sont pas encore lues. */

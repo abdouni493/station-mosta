@@ -25,6 +25,7 @@ import { money, formatDate, Table } from '@/src/components/biz/Kit';
 import {
   WorkforceReport, WorkforceWorker, WorkforcePart, WFBrigade, PART_META,
 } from '@/src/lib/workforceReporting';
+import { boundLabel } from '@/src/lib/reportPeriod';
 
 const fmtDate = (s?: string) => (s ? formatDate(s) : '—');
 const fmtDateTime = (s?: string) => {
@@ -39,7 +40,7 @@ const liters = (n: number) => `${(n || 0).toLocaleString('fr-FR', { maximumFract
  */
 const rangeLabel = (from?: string, to?: string) => (!from && !to
   ? 'toutes les dates'
-  : `${from ? fmtDate(from) : 'origine'} → ${to ? fmtDate(to) : "aujourd'hui"}`);
+  : `${from ? boundLabel(from) : 'origine'} → ${to ? boundLabel(to) : "aujourd'hui"}`);
 
 const PART_ICON: Record<WorkforcePart, React.ElementType> = {
   carburant: Fuel, cafeteria: Coffee, lavage: Droplets,

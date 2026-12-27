@@ -20,6 +20,7 @@ import {
   ShoppingCart, Receipt, CreditCard, Target, Wallet, Layers, AlertTriangle, History,
   ChevronRight, Info,
 } from 'lucide-react';
+import { boundLabel } from '@/src/lib/reportPeriod';
 import { cn } from '@/src/lib/utils';
 import { money, formatDate, Modal, Badge } from '@/src/components/biz/Kit';
 import { CaisseBreakdown, CaisseLine } from '@/src/lib/treasuryReporting';
@@ -116,7 +117,7 @@ export default function CaisseDetailModal({ open, onClose, detail, from, to }: {
   return (
     <Modal open={open} onClose={onClose} icon={PiggyBank} size="2xl" fullHeight
       title="Solde de la caisse générale"
-      subtitle={`Du ${formatDate(from)} au ${formatDate(to)} · ${detail.counts.period} mouvement(s) sur la période`}
+      subtitle={`Du ${boundLabel(from)} au ${boundLabel(to)} · ${detail.counts.period} mouvement(s) sur la période`}
       footer={<>
         <div className="mr-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold">
           <span className="text-emerald-600">Entrées +{money(detail.in)}</span>
@@ -156,7 +157,7 @@ export default function CaisseDetailModal({ open, onClose, detail, from, to }: {
           </p>
           <div className="flex flex-wrap items-stretch gap-2">
             <Step label="Ouverture de période" value={detail.opening} sign="" tone="text-slate-700"
-              hint={detail.counts.before ? `${detail.counts.before} mouvement(s) avant le ${formatDate(from)}` : 'aucun mouvement avant'} />
+              hint={detail.counts.before ? `${detail.counts.before} mouvement(s) avant le ${boundLabel(from)}` : 'aucun mouvement avant'} />
             <Step label="Entrées de la période" value={detail.in} sign="+" tone="text-emerald-600"
               hint={`${detail.counts.in} encaissement(s)`} />
             <Step label="Sorties de la période" value={detail.out} sign="−" tone="text-red-600"
@@ -170,7 +171,7 @@ export default function CaisseDetailModal({ open, onClose, detail, from, to }: {
               <>
                 <Step label="Mouvements postérieurs" value={detail.after} sign="+"
                   tone={detail.after >= 0 ? 'text-emerald-600' : 'text-red-600'}
-                  hint={`${detail.counts.after} après le ${formatDate(to)}`} />
+                  hint={`${detail.counts.after} après le ${boundLabel(to)}`} />
                 <Step label="Solde aujourd'hui" value={detail.balance} sign="="
                   tone={negative ? 'text-red-600' : 'text-emerald-600'} />
               </>
@@ -289,7 +290,7 @@ export default function CaisseDetailModal({ open, onClose, detail, from, to }: {
             <button onClick={() => setShowBefore(v => !v)}
               className="w-full flex items-center gap-2 text-xs font-black uppercase tracking-wide text-[#002d87] rounded-xl px-3 py-2.5 bg-slate-50 hover:bg-slate-100 transition-colors">
               <History className="w-4 h-4 text-[#FFB800]" />
-              Ce qui compose l'ouverture ({detail.counts.before} mouvement(s) avant le {formatDate(from)})
+              Ce qui compose l'ouverture ({detail.counts.before} mouvement(s) avant le {boundLabel(from)})
               <span className="ml-auto font-black tabular-nums text-slate-700">{money(detail.opening)}</span>
               <ChevronRight className={cn('w-4 h-4 text-slate-400 transition-transform', showBefore && 'rotate-90')} />
             </button>
@@ -307,7 +308,7 @@ export default function CaisseDetailModal({ open, onClose, detail, from, to }: {
             <button onClick={() => setShowAfter(v => !v)}
               className="w-full flex items-center gap-2 text-xs font-black uppercase tracking-wide text-[#002d87] rounded-xl px-3 py-2.5 bg-amber-50 hover:bg-amber-100 transition-colors">
               <AlertTriangle className="w-4 h-4 text-amber-500" />
-              Mouvements postérieurs au {formatDate(to)} ({detail.counts.after}) — comptés dans le solde
+              Mouvements postérieurs au {boundLabel(to)} ({detail.counts.after}) — comptés dans le solde
               <span className={cn('ml-auto font-black tabular-nums', detail.after >= 0 ? 'text-emerald-600' : 'text-red-600')}>
                 {money(detail.after)}
               </span>

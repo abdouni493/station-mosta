@@ -21,6 +21,7 @@ import { Modal, money, formatDate, Table, Badge } from '@/src/components/biz/Kit
 import {
   PartReport, clientCashSummary, clientPaymentsByMode, isCashMode,
 } from '@/src/lib/bizReporting';
+import { boundLabel } from '@/src/lib/reportPeriod';
 import { WorkforceWorker } from '@/src/lib/workforceReporting';
 import { ServiceWorksPanel } from '@/src/components/biz/WorkforceView';
 
@@ -1082,7 +1083,7 @@ export default function ReportView({ report: r, serviceWorkers }: {
 
       {/* Drill-down modal */}
       <Modal open={detail !== null} onClose={() => setDetail(null)} size="2xl"
-        title={detail ? modalTitle[detail] : ''} subtitle={`${r.label} — ${fmtDate(r.from)} → ${fmtDate(r.to)}`}>
+        title={detail ? modalTitle[detail] : ''} subtitle={`${r.label} — ${boundLabel(r.from)} → ${boundLabel(r.to)}`}>
         <AnimatePresence mode="wait">
           <motion.div key={detail || 'x'} initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="max-h-[65vh] overflow-y-auto custom-scrollbar -mx-2 px-2">
             {detail === 'sales' && <SalesTable rows={r.sales} />}

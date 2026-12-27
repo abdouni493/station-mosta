@@ -123,7 +123,7 @@ function buildModuleRoutes(key: ModuleKey): ModuleRoute[] {
     add('workers', <ModuleWorkers moduleKey={key} />);
     add('expenses', <ModuleExpenses moduleKey={key} />);
     add('caisse', <ModuleCaisse moduleKey={key} />);
-    add('reports', <ModuleReports moduleKey={key} />);
+    add('reports', <ModuleReports key={key} moduleKey={key} />);
     add('feedbacks', <ModuleFeedbacks moduleKey={key} />);
   } else {
     add('stock', <ModuleStock moduleKey={key} />);
@@ -140,7 +140,7 @@ function buildModuleRoutes(key: ModuleKey): ModuleRoute[] {
     add('workers', <ModuleWorkers moduleKey={key} />);
     add('expenses', <ModuleExpenses moduleKey={key} />);
     add('caisse', <ModuleCaisse moduleKey={key} />);
-    add('reports', <ModuleReports moduleKey={key} />);
+    add('reports', <ModuleReports key={key} moduleKey={key} />);
     add('feedbacks', <ModuleFeedbacks moduleKey={key} />);
   }
   return routes;
@@ -273,6 +273,8 @@ function ModuleRouteGuard({
 
   if (pending) return <></>;
   if (!allowed) return <Navigate to="/dashboard" replace />;
+  // Un rapport s'ouvre vide : il lit sa partie lui-même, au clic sur « Générer ».
+  if (iface === 'reports') return element;
   // La partie s'affiche quand elle est lue — jamais vide « en attendant ».
   return <BizModuleGate moduleKey={moduleKey as ModuleKey}>{element}</BizModuleGate>;
 }

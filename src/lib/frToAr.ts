@@ -765,4 +765,16 @@ export const FR_AR: Record<string, string> = {
   "⚠️ Cette piste est déjà assignée à un autre pompiste": "⚠️ هذا المسار معيّن مسبقًا لعامل مضخة آخر",
   "Détails Brigade": "تفاصيل الفرقة",
   "Comptabilisée": "تمت المحاسبة",
+
+  // Rapports — période et génération à la demande
+  "Date début": "تاريخ البداية",
+  "Date fin": "تاريخ النهاية",
+  "Heure début": "ساعة البداية",
+  "Heure fin": "ساعة النهاية",
+  "Générer le rapport": "إنشاء التقرير",
+  "Dernières 24 h": "آخر 24 ساعة",
+  "Rapport affiché :": "التقرير المعروض:",
+  "Préciser l'heure et la minute": "تحديد الساعة والدقيقة",
+  "Chargement des données du rapport…": "جارٍ تحميل بيانات التقرير…",
+  "Choisissez la période puis cliquez sur « Générer le rapport ».": "اختر الفترة ثم اضغط على «إنشاء التقرير».",
 };

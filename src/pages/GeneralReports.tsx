@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
-  FileBarChart, Globe2, Fuel, ChevronRight, Printer, Calendar, TrendingUp, ShoppingCart,
+  FileBarChart, Globe2, Fuel, ChevronRight, Printer, TrendingUp, ShoppingCart,
   CreditCard, CircleDollarSign, Boxes, Users, Truck, AlertTriangle, CalendarClock, Store, Coffee,
   UtensilsCrossed, Wrench, UsersRound, PiggyBank, Landmark, Target, Clock, Car, Banknote, Layers,
   Droplets, Wallet, Hash, X, Trash2, Flame, Undo2, Scale, Moon, LineChart,
@@ -10,7 +11,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn, matchesSearch } from '@/src/lib/utils';
 import { ModuleKey, MODULES, BizLineItem, isReversedSale, formatQty } from '@/src/lib/bizConfig';
 import { applyRestock, describeRestock, restockPlan } from '@/src/lib/bizRestock';
-import { useBizAll, useBiz } from '@/src/store/BizContext';
+import { useBizAll, useBiz, useBizReportLoader } from '@/src/store/BizContext';
 import { useAppState, useAppDispatch, CAISSE_ID } from '@/src/store/AppContext';
 import { removeBizExpenseLedger } from '@/src/lib/bizExpenseLedger';
 import { money, formatDate, Modal, Badge, Confirm, Table } from '@/src/components/biz/Kit';
@@ -40,6 +41,8 @@ import {
 } from '@/src/components/biz/ReportFiche';
 import { deleteFuelPurchase, tankDeltasOf, describeTankDeltas, litersOf } from '@/src/lib/fuelPurchase';
 import { unpaidSupplierInvoices, purchasePaid, purchaseRest } from '@/src/lib/supplierDebt';
+import { boundLabel } from '@/src/lib/reportPeriod';
+import { ReportLoad, ReportPeriodBar, ReportPlaceholder, useReportPeriod, useReportSource } from '@/src/components/ReportPeriod';
 import { toast } from 'react-hot-toast';
 
 type ActiveKey =
@@ -62,6 +65,25 @@ const SECTIONS: { id: ActiveKey; label: string; icon: React.ElementType; hint: s
 
 /** Sections that are a per-activity `PartReport` (the others have their own view). */
 const PART_SECTIONS: ActiveKey[] = ['carburant', 'cafeteria', 'lavage'];
+
+/** Parties que la section doit avoir lues pour s'afficher. */
+const partsOf = (id: ActiveKey): ModuleKey[] =>
+  id === 'carburant' ? [] : id === 'cafeteria' || id === 'lavage' ? [id] : ['cafeteria', 'lavage'];
+
+const NO_RANGE = { from: '', to: '' };
+
+/** Un calcul fait à sa première lecture, puis gardé. `peek` ne calcule jamais. */
+interface Lazy<T> { (): T; peek: () => T | undefined }
+function once<T>(compute: () => T): Lazy<T> {
+  let done = false;
+  let value: T | undefined;
+  const read = (() => {
+    if (!done) { value = compute(); done = true; }
+    return value as T;
+  }) as Lazy<T>;
+  read.peek = () => value;
+  return read;
+}
 
 // ─── Card drill-downs ─────────────────────────────────────────────────────────
 /**
@@ -100,7 +122,7 @@ interface CardDetail {
 
 export default function GeneralReports() {
   const biz = useBizAll();
-  const app = useAppState();
+  const app = useReportSource(useAppState());
   const dispatch = useAppDispatch();
   const cafeteriaBiz = useBiz('cafeteria');
   const lavageBiz = useBiz('lavage');
@@ -109,10 +131,6 @@ export default function GeneralReports() {
   const moduleFicheRef = useRef<HTMLDivElement>(null);
   const purchasesFicheRef = useRef<HTMLDivElement>(null);
 
-  const firstDay = new Date(); firstDay.setDate(1);
-  const [from, setFrom] = useState(firstDay.toISOString().split('T')[0]);
-  const [to, setTo] = useState(new Date().toISOString().split('T')[0]);
-  const [range, setRange] = useState({ from, to });
   const [active, setActive] = useState<ActiveKey>('global');
   const [showPurchases, setShowPurchases] = useState(false);
   // Which KPI card's drill-down is open (every card is clickable → its detail list).
@@ -124,51 +142,80 @@ export default function GeneralReports() {
   /** Réglages de zakât — conservés sur ce poste d'une session à l'autre. */
   const [zakatConfig, setZakatConfig] = useState<ZakatConfig>(() => loadZakatConfig());
 
-  const reports: Record<'carburant' | 'cafeteria' | 'lavage', PartReport> = useMemo(() => ({
-    carburant: computeCarburantReport(app, range.from, range.to),
+  // ── Rien n'est lu ni calculé avant « Générer » ──
+  // Et ensuite, seulement ce que la SECTION ouverte affiche : le rapport
+  // Carburant ne télécharge aucune partie, celui de la Cafétéria ne fait pas
+  // venir les données du Lavage.
+  const { modules: partStatus, loadForReport } = useBizReportLoader();
+  const period = useReportPeriod(() => loadForReport(partsOf(active)));
+  const applied = period.applied;
+  const range = applied ?? NO_RANGE;
+  const isReady = (id: ActiveKey) => !!applied && partsOf(id).every(m => partStatus[m].loaded);
+  const ready = isReady(active);
+
+  /** Section ouverte après coup : ses parties manquantes sont lues à ce moment-là. */
+  const [sectionError, setSectionError] = useState<string | null>(null);
+  const loadSection = () => {
+    setSectionError(null);
+    void loadForReport(partsOf(active)).then((r: ReportLoad) => { if (!r.ready) setSectionError(r.error || 'Chargement impossible'); });
+  };
+  useEffect(() => {
+    setSectionError(null);
+    if (applied && !ready) loadSection();
+    // `ready` change quand la lecture aboutit : il n'a pas à la relancer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, applied]);
+
+  /**
+   * Chaque calcul est fait à sa première lecture, puis gardé tant que les
+   * données et la période ne changent pas. Une section ne paie donc que ce
+   * qu'elle montre ; `peek` relit un résultat déjà là sans jamais le calculer.
+   */
+  const calc = useMemo(() => {
+    const { from, to } = range;
+    const carburant = once<PartReport>(() => computeCarburantReport(app, from, to));
     // Le grand livre est passé aux parties commerciales : sans lui, leur caisse
     // ignorait les virements partis de leur coffre vers la banque. Les dépenses
     // de la station, elles, sont réparties selon l'activité qui les supporte —
     // sans quoi une dépense de la Cafétéria pesait sur le Carburant.
-    cafeteria: computeModuleReport(biz.cafeteria, 'cafeteria', range.from, range.to, app.treasuryTransactions, app.expenses),
-    lavage: computeModuleReport(biz.lavage, 'lavage', range.from, range.to, app.treasuryTransactions, app.expenses),
-  }), [biz, app, range]);
-
-  const global: GlobalReport = useMemo(
-    () => consolidate([reports.carburant, reports.cafeteria, reports.lavage], range.from, range.to),
-    [reports, range],
-  );
-
-  // Ces annotations ne sont pas décoratives : `@types/react` n'est pas installé,
-  // donc tout ce que rend un hook vaut `any` et rien de ce qui en sort n'est
-  // vérifié. C'est ainsi qu'un `parts[].workers` — un champ qui n'a jamais
-  // existé — a traversé la compilation pour planter à l'écran. Nommer le type
-  // rebranche le compilateur sur tout ce qui lit ces rapports.
-  const workforce: WorkforceReport = useMemo(() => computeWorkforce(app, biz, range.from, range.to), [app, biz, range]);
-  const treasury: TreasuryReport = useMemo(() => computeTreasuryReport(app, biz, range.from, range.to), [app, biz, range]);
-
-  // ── Valeur du stock — les deux valorisations, activité par activité ──
-  const stockValuation: StockValuation = useMemo(() => computeStockValuation(app, biz), [app, biz]);
-
-  // ── Inventaires — les comptages de chaque partie et leurs décalages ──
-  // Chaque inventaire porte déjà son rapport d'écarts figé : on ne fait que les
-  // rassembler, pour que cet écran ne puisse pas contredire celui de la partie.
-  const inventaireParts = useMemo(() => [
-    summarizeInventaires(biz.cafeteria, 'cafeteria', MODULES.cafeteria.label, MODULES.cafeteria.emoji),
-    summarizeInventaires(biz.lavage, 'lavage', MODULES.lavage.label, MODULES.lavage.emoji),
-  ], [biz]);
-  const inventaireLosses = useMemo(() => collectLosses(inventaireParts), [inventaireParts]);
-  const inventaireLossTotal = useMemo(
-    () => inventaireParts.reduce((s, p) => s + p.lossValue, 0), [inventaireParts]);
-
-  // ── Fonds de roulement — bâti SUR la trésorerie et les rapports déjà calculés,
-  //    pour qu'il ne puisse jamais annoncer un autre chiffre qu'eux. ──
-  const workingCapital: WorkingCapitalReport = useMemo(
-    () => computeWorkingCapital(treasury, global.parts, stockValuation),
-    [treasury, global.parts, stockValuation]);
+    const cafeteria = once<PartReport>(() => computeModuleReport(biz.cafeteria, 'cafeteria', from, to, app.treasuryTransactions, app.expenses));
+    const lavage = once<PartReport>(() => computeModuleReport(biz.lavage, 'lavage', from, to, app.treasuryTransactions, app.expenses));
+    const global = once<GlobalReport>(() => consolidate([carburant(), cafeteria(), lavage()], from, to));
+    const workforce = once<WorkforceReport>(() => computeWorkforce(app, biz, from, to));
+    const treasury = once<TreasuryReport>(() => computeTreasuryReport(app, biz, from, to));
+    // Valeur du stock — les deux valorisations, activité par activité.
+    const stockValuation = once<StockValuation>(() => computeStockValuation(app, biz));
+    // Inventaires — chaque inventaire porte déjà son rapport d'écarts figé : on
+    // ne fait que les rassembler, pour ne pas contredire l'écran de la partie.
+    const inventaireParts = once(() => [
+      summarizeInventaires(biz.cafeteria, 'cafeteria', MODULES.cafeteria.label, MODULES.cafeteria.emoji),
+      summarizeInventaires(biz.lavage, 'lavage', MODULES.lavage.label, MODULES.lavage.emoji),
+    ]);
+    const inventaireLossTotal = once(() => inventaireParts().reduce((s, p) => s + p.lossValue, 0));
+    // Fonds de roulement — bâti SUR la trésorerie et les rapports déjà calculés,
+    // pour qu'il ne puisse jamais annoncer un autre chiffre qu'eux.
+    const workingCapital = once<WorkingCapitalReport>(() => computeWorkingCapital(treasury(), global().parts, stockValuation()));
+    // Zakât — l'assiette est prise dans l'application, jamais ressaisie.
+    const zakatInputs = once<ZakatInputs>(() => ({
+      caisse: workingCapital().cashTotal,
+      banques: workingCapital().bankTotal,
+      stock: stockValuation().parts.map(p => ({
+        key: p.key as 'carburant' | 'cafeteria' | 'lavage',
+        label: p.label, emoji: p.emoji, buyValue: p.buyValue, sellValue: p.sellValue,
+      })),
+      creances: workingCapital().receivablesTotal,
+      dettesFournisseurs: workingCapital().payablesTotal,
+    }));
+    return {
+      reports: { carburant, cafeteria, lavage },
+      global, workforce, treasury, stockValuation, inventaireParts, inventaireLossTotal, workingCapital, zakatInputs,
+    };
+  }, [app, biz, range]);
 
   // ── Analyses — une par activité, plus leur consolidation ──
+  const needAnalytics = ready && active === 'analyses';
   const analytics = useMemo(() => {
+    if (!needAnalytics) return null;
     const g = grain || pickGranularity(range.from, range.to);
     const parts = [
       computeCarburantAnalytics(app, range.from, range.to, g),
@@ -176,24 +223,14 @@ export default function GeneralReports() {
       computeModuleAnalytics(biz.lavage, 'lavage', range.from, range.to, g, app.expenses),
     ];
     return { parts, global: consolidateAnalytics(parts, range.from, range.to, g) };
-  }, [app, biz, range, grain]);
-
-  // ── Zakât — l'assiette est prise dans l'application, jamais ressaisie ──
-  const zakatInputs = useMemo<ZakatInputs>(() => ({
-    caisse: workingCapital.cashTotal,
-    banques: workingCapital.bankTotal,
-    stock: stockValuation.parts.map(p => ({
-      key: p.key as 'carburant' | 'cafeteria' | 'lavage',
-      label: p.label, emoji: p.emoji, buyValue: p.buyValue, sellValue: p.sellValue,
-    })),
-    creances: workingCapital.receivablesTotal,
-    dettesFournisseurs: workingCapital.payablesTotal,
-  }), [workingCapital, stockValuation]);
+  }, [needAnalytics, app, biz, range, grain]);
 
   // Detailed fuel purchases of the period — the "Achats carburant" drill-down and
   // its printable fiche. Unlike the aggregate report, each achat keeps its full
   // payment breakdown (mode, n° de chèque / bordereau, compte débité).
+  const needPurchases = ready && showPurchases;
   const fuelPurchases = useMemo<FuelPurchaseDetail[]>(() => {
+    if (!needPurchases) return [];
     const suppliers: any[] = app.suppliers || [];
     const tanks: any[] = app.tanks || [];
     const bankAccounts: any[] = app.bankAccounts || [];
@@ -248,12 +285,26 @@ export default function GeneralReports() {
           notes: pay.notes,
         })),
       }));
-  }, [app, range]);
+  }, [needPurchases, app, range]);
 
   // Underlying list behind every KPI card. Rows carry their own delete action so
   // the user can drill in and remove an entry (a sale, an expense, a product…);
   // derived rows (bénéfice net, alertes) are shown read-only.
-  const cardDetails = useMemo<Record<CardKey, CardDetail>>(() => {
+  // Préparées seulement quand une carte est ouverte : ces listes portent chaque
+  // opération de la période, et personne ne les lit tant qu'on ne clique pas.
+  const needCards = ready && activeCard !== null;
+  const cardDetails = useMemo<Record<CardKey, CardDetail> | null>(() => {
+    if (!needCards) return null;
+    const reports: Record<'carburant' | 'cafeteria' | 'lavage', PartReport> = {
+      carburant: calc.reports.carburant(), cafeteria: calc.reports.cafeteria(), lavage: calc.reports.lavage(),
+    };
+    const global = calc.global();
+    const treasury = calc.treasury();
+    const workforce = calc.workforce();
+    const workingCapital = calc.workingCapital();
+    const stockValuation = calc.stockValuation();
+    const inventaireLosses = collectLosses(calc.inventaireParts());
+    const inventaireLossTotal = calc.inventaireLossTotal();
     const bizOf = (k: 'cafeteria' | 'lavage') => (k === 'cafeteria' ? cafeteriaBiz : lavageBiz);
     /**
      * Supprimer une dépense emporte la ligne de trésorerie qu'elle avait
@@ -690,11 +741,10 @@ export default function GeneralReports() {
       stockSell:    { title: 'Stock au prix de vente', icon: TrendingUp, subtitle: "Ce que la réserve rapportera si tout part au prix affiché", rows: stockSellRows, total: stockValuation.sellValue, totalLabel: 'Valeur de vente', note: `Au prix d'achat la même réserve vaut ${money(stockValuation.buyValue)} : l'écart, ${money(stockValuation.margin)}, est une marge LATENTE — elle n'existe que si la marchandise se vend.` },
       cogs:         { title: 'Coût des marchandises vendues', icon: Layers, subtitle: 'Ce que les ventes de la période ont réellement coûté', rows: cogsRows, total: global.cogs, totalLabel: 'Coût total', note: `Ventes ${money(global.salesTotal)} − coût des marchandises ${money(global.cogs)} = marge brute ${money(global.grossMargin)}. C'est la part du prix de vente qui n'est PAS un gain : les litres achetés, les ingrédients, le prix d'achat des articles.` },
     };
-  }, [global, reports, app, biz, range, dispatch, cafeteriaBiz, lavageBiz, inventaireLosses, inventaireLossTotal,
-    treasury, workforce, workingCapital, stockValuation]);
+  }, [needCards, calc, app, biz, range, dispatch, cafeteriaBiz, lavageBiz]);
 
-  const activeReport: PartReport | null = PART_SECTIONS.includes(active)
-    ? reports[active as 'carburant' | ModuleKey]
+  const activeReport: PartReport | null = ready && PART_SECTIONS.includes(active)
+    ? calc.reports[active as 'carburant' | ModuleKey]()
     : null;
 
   /**
@@ -705,9 +755,9 @@ export default function GeneralReports() {
    */
   const serviceWorkers: WorkforceWorker[] = useMemo(() => {
     const key = active as ModuleKey;
-    if (!MODULES[key]?.isService) return [];
-    return workforce.workers.filter(w => w.part === key);
-  }, [workforce, active]);
+    if (!ready || !MODULES[key]?.isService) return [];
+    return calc.workforce().workers.filter(w => w.part === key);
+  }, [ready, calc, active]);
   const activeInfo = SECTIONS.find(s => s.id === active)!;
   const ActiveIcon = activeInfo.icon;
 
@@ -734,11 +784,64 @@ export default function GeneralReports() {
     return describeTankDeltas(tankDeltasOf(purchase, -1), app.tanks || []);
   };
 
-  const generate = () => setRange({ from, to });
   // The two cross-cutting sections have no dedicated printable sheet: they fall
   // back to the consolidated one, which already carries their headline numbers.
-  const handlePrint = () => printFiche(activeReport ? moduleFicheRef.current : globalFicheRef.current);
-  const handlePrintPurchases = () => printFiche(purchasesFicheRef.current);
+  // Une fiche n'est construite que le temps de l'impression.
+  const [printing, setPrinting] = useState<'report' | 'purchases' | null>(null);
+  const handlePrint = () => {
+    flushSync(() => setPrinting('report'));
+    printFiche(activeReport ? moduleFicheRef.current : globalFicheRef.current);
+    setPrinting(null);
+  };
+  const handlePrintPurchases = () => {
+    flushSync(() => setPrinting('purchases'));
+    printFiche(purchasesFicheRef.current);
+    setPrinting(null);
+  };
+
+  // Le contenu est calculé AVANT le menu : les pastilles montrent ce qui l'est
+  // déjà, sans rien calculer pour elles-mêmes. Une pastille absente vaut mieux
+  // qu'un total bâti sur une partie pas encore lue.
+  const overview = ready && active === 'global' ? {
+    global: calc.global(), workforce: calc.workforce(), treasury: calc.treasury(),
+    workingCapital: calc.workingCapital(), stock: calc.stockValuation(),
+    inventaires: calc.inventaireParts(), inventaireLossTotal: calc.inventaireLossTotal(),
+  } : null;
+  const capital = ready && active === 'fonds' ? calc.workingCapital() : null;
+  const stockView = ready && active === 'stock' ? calc.stockValuation() : null;
+  const inventaireView = ready && active === 'inventaires' ? calc.inventaireParts() : null;
+  if (inventaireView) calc.inventaireLossTotal();
+  const zakatView = ready && active === 'zakat' ? calc.zakatInputs() : null;
+  const workforceView = ready && active === 'employes' ? calc.workforce() : null;
+  const treasuryView = ready && active === 'tresorerie' ? calc.treasury() : null;
+
+  const signed = (n: number) => ({ text: money(n).replace(' DA', ''), cls: n >= 0 ? 'text-emerald-300' : 'text-red-300' });
+  /** Le chiffre d'une section — `null` tant qu'il n'a pas été calculé. */
+  const badgeOf = (id: ActiveKey): { text: string; cls: string } | null => {
+    if (!isReady(id)) return null;
+    if (PART_SECTIONS.includes(id)) {
+      const rep = calc.reports[id as 'carburant' | ModuleKey].peek();
+      return rep ? signed(rep.netGain) : null;
+    }
+    if (id === 'global') { const g = calc.global.peek(); return g ? signed(g.netGain) : null; }
+    if (id === 'employes') { const w = calc.workforce.peek(); return w ? { text: `${w.totals.workers}`, cls: 'text-blue-200' } : null; }
+    if (id === 'tresorerie') { const t = calc.treasury.peek(); return t ? signed(t.grandTotal) : null; }
+    if (id === 'fonds') { const w = calc.workingCapital.peek(); return w ? signed(w.workingCapital) : null; }
+    if (id === 'stock') { const v = calc.stockValuation.peek(); return v ? { text: money(v.buyValue).replace(' DA', ''), cls: 'text-amber-300' } : null; }
+    if (id === 'inventaires') {
+      const loss = calc.inventaireLossTotal.peek();
+      return loss === undefined ? null : { text: money(loss).replace(' DA', ''), cls: loss > 0 ? 'text-red-300' : 'text-emerald-300' };
+    }
+    if (id === 'zakat') { const w = calc.workingCapital.peek(); return w ? { text: money(w.cashTotal + w.bankTotal).replace(' DA', ''), cls: 'text-violet-200' } : null; }
+    if (id === 'analyses' && analytics) {
+      const t = analytics.global.trendPct;
+      return { text: `${t >= 0 ? '+' : ''}${t.toFixed(0)}%`, cls: t >= 0 ? 'text-emerald-300' : 'text-red-300' };
+    }
+    return null;
+  };
+  const footGlobal = isReady('global') ? calc.global.peek() : undefined;
+  const footTreasury = isReady('tresorerie') ? calc.treasury.peek() : undefined;
+  const footWorkforce = isReady('employes') ? calc.workforce.peek() : undefined;
 
   return (
     <div className="space-y-8 max-w-[1600px] mx-auto pb-16">
@@ -748,18 +851,12 @@ export default function GeneralReports() {
           <h1 className="text-4xl font-black text-blue-900 uppercase italic tracking-tighter leading-none">Rapports Généraux</h1>
           <p className="text-slate-500 font-medium mt-2 italic leading-relaxed">Bilan consolidé et détaillé de toutes les activités : carburant, cafétéria et lavage & vidange.</p>
         </div>
-        <button onClick={handlePrint} className="btn-primary h-14 px-10 text-[11px] uppercase tracking-[0.25em] italic font-black flex items-center gap-3 shrink-0">
+        {ready && <button onClick={handlePrint} className="btn-primary h-14 px-10 text-[11px] uppercase tracking-[0.25em] italic font-black flex items-center gap-3 shrink-0">
           <Printer className="w-4 h-4" /> Imprimer {activeReport ? 'la fiche' : 'la fiche globale'}
-        </button>
+        </button>}
       </div>
 
-      {/* Date range */}
-      <div className="card-glass p-4 flex flex-wrap items-end gap-3">
-        <div><label className="label-field">Date début</label><input type="date" value={from} onChange={e => setFrom(e.target.value)} className="input-field !w-auto" /></div>
-        <div><label className="label-field">Date fin</label><input type="date" value={to} onChange={e => setTo(e.target.value)} className="input-field !w-auto" /></div>
-        <button className="btn-secondary" onClick={generate}><FileBarChart className="w-4 h-4" /> Générer</button>
-        <span className="ml-auto text-xs text-slate-400 flex items-center gap-1"><Calendar className="w-3.5 h-3.5" /> {formatDate(range.from)} → {formatDate(range.to)}</span>
-      </div>
+      <ReportPeriodBar period={period} />
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8 items-start">
         {/* ── Nav « Rapports Consolidés » ──────────────────────────────────────
@@ -785,29 +882,7 @@ export default function GeneralReports() {
             <nav className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3 py-3 space-y-1">
               {SECTIONS.map(s => {
                 const Icon = s.icon; const isActive = active === s.id;
-                const rep = PART_SECTIONS.includes(s.id) ? reports[s.id as 'carburant' | ModuleKey] : null;
-                // Chaque section porte SON chiffre : le gain d'une activité, la
-                // trésorerie, le fonds de roulement… Une pastille vide ne dirait
-                // rien, et un montant faux serait pire.
-                const badge = rep
-                  ? { text: money(rep.netGain).replace(' DA', ''), cls: rep.netGain >= 0 ? 'text-emerald-300' : 'text-red-300' }
-                  : s.id === 'employes'
-                    ? { text: `${workforce.totals.workers}`, cls: 'text-blue-200' }
-                    : s.id === 'tresorerie'
-                      ? { text: money(treasury.grandTotal).replace(' DA', ''), cls: treasury.grandTotal >= 0 ? 'text-emerald-300' : 'text-red-300' }
-                      : s.id === 'fonds'
-                        ? { text: money(workingCapital.workingCapital).replace(' DA', ''), cls: workingCapital.workingCapital >= 0 ? 'text-emerald-300' : 'text-red-300' }
-                        : s.id === 'stock'
-                          ? { text: money(stockValuation.buyValue).replace(' DA', ''), cls: 'text-amber-300' }
-                          : s.id === 'inventaires'
-                            ? { text: money(inventaireLossTotal).replace(' DA', ''), cls: inventaireLossTotal > 0 ? 'text-red-300' : 'text-emerald-300' }
-                          : s.id === 'zakat'
-                            ? { text: money(zakatInputs.caisse + zakatInputs.banques).replace(' DA', ''), cls: 'text-violet-200' }
-                          : s.id === 'analyses'
-                            ? { text: `${analytics.global.trendPct >= 0 ? '+' : ''}${analytics.global.trendPct.toFixed(0)}%`, cls: analytics.global.trendPct >= 0 ? 'text-emerald-300' : 'text-red-300' }
-                            : s.id === 'global'
-                              ? { text: money(global.netGain).replace(' DA', ''), cls: global.netGain >= 0 ? 'text-emerald-300' : 'text-red-300' }
-                              : null;
+                const badge = badgeOf(s.id);
                 return (
                   <button key={s.id} onClick={() => setActive(s.id)} title={s.hint}
                     className={cn('w-full rounded-xl px-2.5 py-2 flex items-center gap-2.5 transition-all text-left group',
@@ -833,22 +908,22 @@ export default function GeneralReports() {
               })}
             </nav>
             {/* Pied — les deux totaux que le gérant garde sous les yeux */}
-            <div className="px-4 py-3.5 border-t border-white/10 space-y-2.5 shrink-0" style={{ background: 'rgba(0,0,0,0.2)' }}>
+            {footGlobal && footTreasury && footWorkforce && <div className="px-4 py-3.5 border-t border-white/10 space-y-2.5 shrink-0" style={{ background: 'rgba(0,0,0,0.2)' }}>
               <div>
                 <p className="text-[9px] font-black uppercase tracking-widest text-white/40">Gain net total</p>
-                <p className={cn('text-xl font-black tabular-nums leading-tight', global.netGain >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(global.netGain)}</p>
+                <p className={cn('text-xl font-black tabular-nums leading-tight', footGlobal.netGain >= 0 ? 'text-emerald-400' : 'text-red-400')}>{money(footGlobal.netGain)}</p>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div className="rounded-lg bg-white/5 px-2.5 py-1.5">
                   <p className="text-[9px] font-black uppercase tracking-wide text-white/40">Trésorerie</p>
-                  <p className={cn('text-[12px] font-black tabular-nums leading-tight', treasury.grandTotal >= 0 ? 'text-[#FFB800]' : 'text-red-400')}>{money(treasury.grandTotal)}</p>
+                  <p className={cn('text-[12px] font-black tabular-nums leading-tight', footTreasury.grandTotal >= 0 ? 'text-[#FFB800]' : 'text-red-400')}>{money(footTreasury.grandTotal)}</p>
                 </div>
                 <div className="rounded-lg bg-white/5 px-2.5 py-1.5">
                   <p className="text-[9px] font-black uppercase tracking-wide text-white/40">Employés</p>
-                  <p className="text-[12px] font-black tabular-nums text-white leading-tight">{workforce.totals.workers}</p>
+                  <p className="text-[12px] font-black tabular-nums text-white leading-tight">{footWorkforce.totals.workers}</p>
                 </div>
               </div>
-            </div>
+            </div>}
           </div>
         </div>
 
@@ -866,20 +941,26 @@ export default function GeneralReports() {
                 <p className="text-[10px] text-blue-200 mt-0.5 font-bold truncate">{activeInfo.hint}</p>
               </div>
               <span className="ml-auto text-[10px] font-bold text-blue-200/70 tabular-nums whitespace-nowrap hidden sm:block">
-                {formatDate(range.from)} → {formatDate(range.to)}
+                {applied ? `${boundLabel(range.from)} → ${boundLabel(range.to)}` : ''}
               </span>
             </div>
             <div className="p-5 sm:p-6 lg:p-8">
               <AnimatePresence mode="wait">
                 <motion.div key={active} initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-                  {active === 'global' && <GlobalOverview global={global} workforce={workforce} treasury={treasury} workingCapital={workingCapital} stock={stockValuation} inventaires={inventaireParts} inventaireLossTotal={inventaireLossTotal} onSelect={setActive} onOpenPurchases={() => setShowPurchases(true)} onOpenCard={setActiveCard} onOpenCaisse={() => setShowCaisse(true)} />}
-                  {active === 'analyses' && <GlobalAnalyticsView parts={analytics.parts} global={analytics.global} onGranularity={setGrain} />}
-                  {active === 'fonds' && <WorkingCapitalView report={workingCapital} />}
-                  {active === 'stock' && <StockValueView valuation={stockValuation} />}
-                  {active === 'inventaires' && <InventaireReportView parts={inventaireParts} />}
-                  {active === 'zakat' && <ZakatView inputs={zakatInputs} config={zakatConfig} onConfig={setZakatConfig} />}
-                  {active === 'employes' && <WorkforceView report={workforce} />}
-                  {active === 'tresorerie' && <TreasuryView report={treasury} />}
+                  {!ready && (sectionError && !period.busy
+                    ? <div role="alert" className="min-h-[200px] flex flex-col items-center justify-center gap-3 text-center">
+                        <p className="text-sm font-bold text-red-600">{sectionError}</p>
+                        <button className="btn-secondary" onClick={loadSection}>Réessayer</button>
+                      </div>
+                    : <ReportPlaceholder busy={period.busy || !!applied} />)}
+                  {overview && <GlobalOverview {...overview} onSelect={setActive} onOpenPurchases={() => setShowPurchases(true)} onOpenCard={setActiveCard} onOpenCaisse={() => setShowCaisse(true)} />}
+                  {active === 'analyses' && analytics && <GlobalAnalyticsView parts={analytics.parts} global={analytics.global} onGranularity={setGrain} />}
+                  {capital && <WorkingCapitalView report={capital} />}
+                  {stockView && <StockValueView valuation={stockView} />}
+                  {inventaireView && <InventaireReportView parts={inventaireView} />}
+                  {zakatView && <ZakatView inputs={zakatView} config={zakatConfig} onConfig={setZakatConfig} />}
+                  {workforceView && <WorkforceView report={workforceView} />}
+                  {treasuryView && <TreasuryView report={treasuryView} />}
                   {activeReport && <ReportView report={activeReport} serviceWorkers={serviceWorkers} />}
                 </motion.div>
               </AnimatePresence>
@@ -901,23 +982,23 @@ export default function GeneralReports() {
 
       {/* Drill-down d'une carte KPI — liste détaillée + suppression */}
       <CardDetailModal
-        detail={activeCard ? cardDetails[activeCard] : null}
+        detail={activeCard && cardDetails ? cardDetails[activeCard] : null}
         onClose={() => setActiveCard(null)}
       />
 
       {/* Le solde de la caisse générale, expliqué mouvement par mouvement */}
-      <CaisseDetailModal
+      {overview && <CaisseDetailModal
         open={showCaisse}
         onClose={() => setShowCaisse(false)}
-        detail={treasury.caisseDetail}
+        detail={overview.treasury.caisseDetail}
         from={range.from}
         to={range.to}
-      />
+      />}
 
       {/* Off-screen printable fiches */}
-      <GlobalFiche ref={globalFicheRef} global={global} settings={settings} />
-      {activeReport && <ModuleFiche ref={moduleFicheRef} report={activeReport} settings={settings} />}
-      <PurchasesFiche ref={purchasesFicheRef} purchases={fuelPurchases} from={range.from} to={range.to} settings={settings} />
+      {printing === 'report' && ready && !activeReport && <GlobalFiche ref={globalFicheRef} global={calc.global()} settings={settings} />}
+      {printing === 'report' && activeReport && <ModuleFiche ref={moduleFicheRef} report={activeReport} settings={settings} />}
+      {printing === 'purchases' && <PurchasesFiche ref={purchasesFicheRef} purchases={fuelPurchases} from={range.from} to={range.to} settings={settings} />}
     </div>
   );
 }
@@ -1671,7 +1752,7 @@ function PurchasesDetailModal({ open, onClose, purchases, range, onPrint, onDele
   return (
     <Modal open={open} onClose={onClose} icon={ShoppingCart} size="2xl" fullHeight
       title="Achats Carburant — par type de carburant"
-      subtitle={`Du ${formatDate(range.from)} au ${formatDate(range.to)} · ${purchases.length} achat(s) · ${groups.length} carburant(s)`}
+      subtitle={`Du ${boundLabel(range.from)} au ${boundLabel(range.to)} · ${purchases.length} achat(s) · ${groups.length} carburant(s)`}
       footer={<>
         <div className="mr-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold">
           <span className="text-slate-400 uppercase tracking-widest">{totals.liters.toLocaleString('fr-FR', { maximumFractionDigits: 2 })} L</span>

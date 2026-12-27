@@ -13,6 +13,9 @@ import { cn } from "@/src/lib/utils";
 import { useAppState, useModulePermission } from "../store/AppContext";
 import { derivedFuelSales, derivedPumpStats, computeCarburantSales } from "../lib/carburantSales";
 import { exportElementToPdf } from "../lib/pdf";
+import { within, periodEnd } from "../lib/period";
+import { boundLabel, boundFileLabel } from "../lib/reportPeriod";
+import { ReportPeriodBar, ReportPlaceholder, useReportPeriod, useReportSource } from "../components/ReportPeriod";
 // xlsx pèse ~400 Ko : chargé à la demande au clic « Excel », pas au démarrage.
 
 /* ── Colour palette ── */
@@ -166,7 +169,12 @@ const DataTable = ({ headers, rows, emptyMsg = "Aucune donnée" }: {
    MAIN COMPONENT
 ════════════════════════════════════════ */
 const Reports = () => {
-  const app = useAppState();
+  const app = useReportSource(useAppState());
+  // Rien n'est calculé avant « Générer » : sans période, toutes les listes sont vides.
+  const period = useReportPeriod();
+  const applied = period.applied;
+  const startDate: string = applied?.from ?? "";
+  const endDate: string = applied?.to ?? "";
   const {
     shopSales, tanks, pumps, brigades, deliveryNotes, expenses,
     products, brigadeChefs, pompistes, gerants, magasinWorkers, clients,
@@ -175,7 +183,9 @@ const Reports = () => {
   // La vente de carburant, c'est la BRIGADE. Cet écran lisait `fuel_sales`, une
   // table que plus aucun écran n'écrit : recette carburant, volume vendu et
   // croissance d'une période à l'autre valaient tous zéro.
-  const fuelSales = useMemo(() => derivedFuelSales(app), [app]);
+  // Seules les brigades de la période sont lues — plus tout l'historique.
+  const fSales = useMemo(
+    () => (applied ? derivedFuelSales(app, applied.from, applied.to) : []), [app, applied]);
   // Ce qui est réellement rentré du carburant, par nature : espèces remises,
   // TPE encaissé en banque, bons clients passés en créance, et le manquant. Ces
   // montants vivent dans la comptabilité de clôture des brigades — jamais dans
@@ -183,29 +193,20 @@ const Reports = () => {
   const perm = useModulePermission('Rapports');
 
   const [activeCategory, setActiveCategory] = useState("Opérations");
-  const [startDate, setStartDate] = useState(
-    new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split("T")[0]
-  );
-  const [endDate, setEndDate] = useState(new Date().toISOString().split("T")[0]);
   const [filterChef, setFilterChef] = useState("Tous");
   const previewRef = useRef<HTMLDivElement>(null);
 
   /* ── Date filter ── */
-  const inRange = (d: string) => {
-    const dt = new Date(d);
-    const s  = new Date(startDate);
-    const e  = new Date(endDate); e.setHours(23, 59, 59);
-    return dt >= s && dt <= e;
-  };
+  const inRange = (d: string) => !!applied && within(d, startDate, endDate);
 
   /* ── Filtered data ── */
-  const fSales  = useMemo(() => fuelSales.filter(s => inRange(s.date)), [fuelSales, startDate, endDate]);
   const fuelCollected = useMemo(() => {
+    if (!applied) return { cash: 0, tpe: 0, credit: 0, expense: 0, rest: 0 };
     const r = computeCarburantSales(app, startDate, endDate);
     return { cash: r.cash, tpe: r.tpe, credit: r.credit, expense: r.expense, rest: r.rest };
-  }, [app, startDate, endDate]);
+  }, [app, applied, startDate, endDate]);
   const sSales  = useMemo(() => shopSales.filter(s => inRange(s.date)), [shopSales, startDate, endDate]);
-  const bBrig   = useMemo(() => brigades.filter(b => inRange(b.date)).filter(
+  const bBrig   = useMemo(() => brigades.filter(b => inRange(b.startDatetime || b.date)).filter(
     b => filterChef === "Tous" || b.chefId === filterChef
   ), [brigades, startDate, endDate, filterChef]);
   const dNotes  = useMemo(() => deliveryNotes.filter(d => inRange(d.date)), [deliveryNotes, startDate, endDate]);
@@ -227,13 +228,20 @@ const Reports = () => {
   const totalSalaries = allWorkers.reduce((a, w) => a + (w.baseSalary ?? 0), 0);
 
   /* ── Previous period comparison ── */
-  const prevStart = new Date(startDate); prevStart.setMonth(prevStart.getMonth() - 1);
-  const prevEnd   = new Date(endDate);   prevEnd.setMonth(prevEnd.getMonth() - 1);
-  const prevInRange = (d: string) => { const dt = new Date(d); return dt >= prevStart && dt <= prevEnd; };
-  const prevFuelRev  = fuelSales.filter(s => prevInRange(s.date)).reduce((a, c) => a + c.total, 0);
-  const prevShopRev  = shopSales.filter(s => prevInRange(s.date)).reduce((a, c) => a + c.total, 0);
+  const { prevFuelSales, prevShopSales } = useMemo(() => {
+    if (!applied) return { prevFuelSales: [], prevShopSales: [] };
+    const prevStart = new Date(applied.from); prevStart.setMonth(prevStart.getMonth() - 1);
+    const prevEnd = new Date(periodEnd(applied.to)); prevEnd.setMonth(prevEnd.getMonth() - 1);
+    const from = prevStart.toISOString(), to = prevEnd.toISOString();
+    return {
+      prevFuelSales: derivedFuelSales(app, from, to),
+      prevShopSales: shopSales.filter(s => within(s.date, from, to)),
+    };
+  }, [app, shopSales, applied]);
+  const prevFuelRev  = prevFuelSales.reduce((a, c) => a + c.total, 0);
+  const prevShopRev  = prevShopSales.reduce((a, c) => a + c.total, 0);
   const prevRevenue  = prevFuelRev + prevShopRev;
-  const prevVolume   = fuelSales.filter(s => prevInRange(s.date)).reduce((a, c) => a + c.liters, 0);
+  const prevVolume   = prevFuelSales.reduce((a, c) => a + c.liters, 0);
   const revenueGrowth = prevRevenue > 0 ? ((totalRevenue - prevRevenue) / prevRevenue) * 100 : 0;
   const volumeGrowth  = prevVolume  > 0 ? ((totalVolume  - prevVolume)  / prevVolume)  * 100 : 0;
 
@@ -266,8 +274,8 @@ const Reports = () => {
      n'alimente : toutes les pompes affichaient 0 L. Il vient maintenant des
      RELEVÉS DE PISTOLETS des brigades, qui les portent réellement. */
   const pumpStats = useMemo(
-    () => derivedPumpStats(app, startDate, endDate),
-    [app, startDate, endDate]);
+    () => (applied ? derivedPumpStats(app, applied.from, applied.to) : {}),
+    [app, applied]);
 
   /* ── Payment mode stats ── */
   const fuelByMode = useMemo(() => {
@@ -304,8 +312,8 @@ const Reports = () => {
     if (!previewRef.current) return;
     const ok = await exportElementToPdf(
       previewRef.current,
-      `Rapport_${activeCategory}_${startDate}_${endDate}.pdf`,
-      { header: `Rapport ${activeCategory} — ${startDate} → ${endDate}` }
+      `Rapport_${activeCategory}_${boundFileLabel(startDate)}_${boundFileLabel(endDate)}.pdf`,
+      { header: `Rapport ${activeCategory} — ${boundLabel(startDate)} → ${boundLabel(endDate)}` }
     );
     if (!ok) alert("Échec de la génération du PDF. Réessayez ou utilisez Imprimer → Enregistrer en PDF.");
   };
@@ -332,7 +340,7 @@ const Reports = () => {
     const ws = XLSX.utils.json_to_sheet(data);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, activeCategory);
-    XLSX.writeFile(wb, `Rapport_${activeCategory}_${startDate}.xlsx`);
+    XLSX.writeFile(wb, `Rapport_${activeCategory}_${boundFileLabel(startDate)}.xlsx`);
   };
 
   /* ─────────────────────────────────────
@@ -1045,7 +1053,7 @@ const Reports = () => {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <KpiCard label="Revenu / Litre" value={`${totalVolume > 0 ? (fuelRevenue/totalVolume).toFixed(2) : 0} DA`} icon={Droplets} gradient="linear-gradient(135deg,#2563eb,#3b82f6)" />
               <KpiCard label="Vol. Moy. / Vente" value={`${avgLiters.toFixed(1)} L`} icon={Activity} gradient="linear-gradient(135deg,#7c3aed,#8b5cf6)" />
-              <KpiCard label="Brigade / Jour"   value={(() => { const days = Math.max(1, Math.ceil((new Date(endDate).getTime()-new Date(startDate).getTime())/86400000)); return (bBrig.length/days).toFixed(1); })()} icon={Target} gradient="linear-gradient(135deg,#c98000,#FFB800)" sub="rotation/jour" />
+              <KpiCard label="Brigade / Jour"   value={(() => { const days = Math.max(1, Math.ceil((periodEnd(endDate)-new Date(startDate).getTime())/86400000)); return (bBrig.length/days).toFixed(1); })()} icon={Target} gradient="linear-gradient(135deg,#c98000,#FFB800)" sub="rotation/jour" />
               <KpiCard label="Panier Moyen Mag." value={`${sSales.length > 0 ? (shopRevenue/sSales.length).toFixed(0) : 0} DA`} icon={ShoppingCart} gradient="linear-gradient(135deg,#c98000,#FFB800)" />
             </div>
 
@@ -1135,8 +1143,8 @@ const Reports = () => {
                 {[
                   { l: "Revenus",       curr: totalRevenue, prev: prevRevenue, unit: "DA" },
                   { l: "Volume Carburant", curr: totalVolume, prev: prevVolume,  unit: "L" },
-                  { l: "Ventes Carburant", curr: fSales.length, prev: fuelSales.filter(s=>prevInRange(s.date)).length, unit: "tx" },
-                  { l: "Ventes Magasin",   curr: sSales.length, prev: shopSales.filter(s=>prevInRange(s.date)).length, unit: "tx" },
+                  { l: "Ventes Carburant", curr: fSales.length, prev: prevFuelSales.length, unit: "tx" },
+                  { l: "Ventes Magasin",   curr: sSales.length, prev: prevShopSales.length, unit: "tx" },
                 ].map(row => {
                   const diff = row.curr - row.prev;
                   const pct  = row.prev > 0 ? (diff / row.prev) * 100 : 0;
@@ -1192,13 +1200,13 @@ const Reports = () => {
           </p>
         </div>
         <div className="flex gap-3">
-          {perm.exporter && (
+          {applied && perm.exporter && (
           <button onClick={generateExcel}
             className="h-14 px-6 bg-white border-2 border-slate-200 rounded-2xl flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-slate-500 hover:border-blue-900 hover:text-blue-900 transition-all shadow-sm">
             <Download className="w-4 h-4" /> EXCEL
           </button>
           )}
-          {perm.imprimer && (
+          {applied && perm.imprimer && (
           <button onClick={generatePDF}
             className="h-14 px-8 rounded-2xl flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-white shadow-xl hover:scale-105 transition-all"
             style={{ background: `linear-gradient(135deg, ${C.blue800}, ${C.blue600})` }}>
@@ -1211,7 +1219,7 @@ const Reports = () => {
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
 
         {/* ── LEFT: Settings-style dark sidebar ── */}
-        <div className="lg:col-span-1 space-y-4">
+        <div className="lg:col-span-1 flex flex-col gap-4">
           <div className="rounded-2xl overflow-hidden shadow-xl"
                style={{ background: "linear-gradient(170deg, #001233 0%, #001f5c 35%, #003087 70%, #002470 100%)" }}>
 
@@ -1257,8 +1265,8 @@ const Reports = () => {
             </div>
           </div>
 
-          {/* Date range card (Settings-style, below sidebar) */}
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
+          {/* Période — en tête de colonne : rien ne s'affiche sans « Générer » */}
+          <div className="order-first bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
             <div className="bg-gradient-to-r from-blue-900 via-blue-800 to-blue-900 text-white px-5 py-4 flex items-center gap-3">
               <div className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0"
                    style={{ background: "rgba(255,184,0,0.2)", border: "1px solid rgba(255,184,0,0.3)" }}>
@@ -1270,13 +1278,7 @@ const Reports = () => {
               </div>
             </div>
             <div className="p-5 space-y-3">
-              {[{ label: "Du", val: startDate, set: setStartDate }, { label: "Au", val: endDate, set: setEndDate }].map(f => (
-                <div key={f.label} className="space-y-1">
-                  <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest ml-1">{f.label}</label>
-                  <input type="date" value={f.val} onChange={e => f.set(e.target.value)}
-                    className="w-full h-11 bg-slate-50 border border-slate-100 rounded-xl px-4 text-sm font-black text-blue-900 outline-none focus:ring-2 focus:ring-blue-900/10 focus:border-blue-900/20 transition-all" />
-                </div>
-              ))}
+              <ReportPeriodBar period={period} stacked />
               {(activeCategory === "Opérations" || activeCategory === "Carburant") && (
                 <div className="space-y-1">
                   <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest ml-1">Chef de Brigade</label>
@@ -1291,7 +1293,7 @@ const Reports = () => {
           </div>
 
           {/* Quick stats at a glance */}
-          <div className="rounded-2xl overflow-hidden shadow-xl"
+          {applied && <div className="rounded-2xl overflow-hidden shadow-xl"
                style={{ background: `linear-gradient(135deg, ${C.blue900}, ${C.blue800})` }}>
             <div className="px-5 py-4 border-b border-white/10">
               <p className="text-[10px] font-black uppercase tracking-[0.3em] text-white/40">Vue Rapide</p>
@@ -1318,12 +1320,12 @@ const Reports = () => {
                 </div>
               ))}
             </div>
-          </div>
+          </div>}
         </div>
 
         {/* ── RIGHT: Settings-style content panel ── */}
         <div className="lg:col-span-3">
-          <div ref={previewRef}
+          {!applied ? <ReportPlaceholder /> : <div ref={previewRef}
             className="bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden flex flex-col min-h-[800px] print-section">
 
             {/* Settings-style blue gradient header */}
@@ -1336,7 +1338,7 @@ const Reports = () => {
                 <div>
                   <h2 className="font-black text-sm uppercase tracking-widest italic leading-none">{activeCategory}</h2>
                   <p className="text-[10px] text-blue-200 mt-0.5 font-bold">
-                    Rapport du {startDate} au {endDate}
+                    Rapport du {boundLabel(startDate)} au {boundLabel(endDate)}
                   </p>
                 </div>
               </div>
@@ -1372,7 +1374,7 @@ const Reports = () => {
               </div>
               <div className="text-right">
                 <p className="font-black text-blue-900 uppercase text-sm">{activeCategory} — Périodique</p>
-                <p className="text-[10px] text-slate-400 font-bold mt-1">Du {startDate} au {endDate}</p>
+                <p className="text-[10px] text-slate-400 font-bold mt-1">Du {boundLabel(startDate)} au {boundLabel(endDate)}</p>
                 <p className="text-[9px] text-slate-300 font-bold mt-0.5">Généré le {new Date().toLocaleDateString("fr-FR")}</p>
               </div>
             </div>
@@ -1399,7 +1401,7 @@ const Reports = () => {
                 </div>
               ))}
             </div>
-          </div>
+          </div>}
         </div>
       </div>
 

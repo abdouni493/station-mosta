@@ -12,6 +12,7 @@
 import React from 'react';
 import { printDocumentMode } from '@/src/lib/pdf';
 import { PartReport, GlobalReport } from '@/src/lib/bizReporting';
+import { boundLabel } from '@/src/lib/reportPeriod';
 
 export const C = { blue900: '#001233', blue800: '#001f5c', blue700: '#002d87', blue600: '#003087', gold: '#FFB800' };
 
@@ -168,7 +169,7 @@ export const hiddenWrap: React.CSSProperties = { position: 'fixed', left: -10000
 
 // ─── Module fiche (one part, fully detailed) ─────────────────────────────────
 export const ModuleFiche = React.forwardRef<HTMLDivElement, { report: PartReport; settings: any }>(({ report: r, settings }, ref) => {
-  const period = `Du ${shortDate(r.from)} au ${shortDate(r.to)}`;
+  const period = `Du ${boundLabel(r.from)} au ${boundLabel(r.to)}`;
   const title = `Rapport ${r.label}`;
   const salesTotals = r.salesByProduct.reduce((a, x) => ({ qty: a.qty + x.qty, revenue: a.revenue + x.revenue, cost: a.cost + x.cost, gain: a.gain + x.gain }), { qty: 0, revenue: 0, cost: 0, gain: 0 });
 
@@ -408,7 +409,7 @@ ModuleFiche.displayName = 'ModuleFiche';
 
 // ─── Global consolidated fiche ───────────────────────────────────────────────
 export const GlobalFiche = React.forwardRef<HTMLDivElement, { global: GlobalReport; settings: any }>(({ global: g, settings }, ref) => {
-  const period = `Du ${shortDate(g.from)} au ${shortDate(g.to)}`;
+  const period = `Du ${boundLabel(g.from)} au ${boundLabel(g.to)}`;
   const title = 'Rapport Général Consolidé';
   const allClientDebts = g.parts.flatMap(p => p.clientDebts.map(d => ({ ...d, part: p.label })));
   const allSupplierDebts = g.parts.flatMap(p => p.supplierDebts.map(d => ({ ...d, part: p.label })));
@@ -774,7 +775,7 @@ function FuelTypeSummary({ g }: { g: FuelTypeGroup }) {
 export const PurchasesFiche = React.forwardRef<HTMLDivElement, {
   purchases: FuelPurchaseDetail[]; from: string; to: string; settings: any;
 }>(({ purchases, from, to, settings }, ref) => {
-  const period = `Du ${shortDate(from)} au ${shortDate(to)}`;
+  const period = `Du ${boundLabel(from)} au ${boundLabel(to)}`;
   const title = 'Achats Carburant';
   const totals = purchases.reduce(
     (a, p) => ({ total: a.total + p.total, paid: a.paid + p.paid, rest: a.rest + p.rest, liters: a.liters + p.liters }),

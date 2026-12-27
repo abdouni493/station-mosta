@@ -9,12 +9,14 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/src/lib/utils";
-import { useAppState, useAppDispatch, useModulePermission, isBrigadeExpense } from "../store/AppContext";
+import { useAppState, useModulePermission, isBrigadeExpense } from "../store/AppContext";
 import { computeCarburantSales, derivedPumpStats, derivedTankSales } from "../lib/carburantSales";
 import { exportElementToPdf, printDocumentMode } from "../lib/pdf";
 import { brigadeNozzleRows, brigadePompisteGroups, justifiedByPompiste } from "../lib/brigadeCalc";
 import { clientLedgers } from "../lib/clientLedger";
-import Skeleton from "../components/Skeleton";
+import { within, periodEnd } from "../lib/period";
+import { boundLabel, boundFileLabel } from "../lib/reportPeriod";
+import { ReportPeriodBar, ReportPlaceholder, useReportPeriod, useReportSource } from "../components/ReportPeriod";
 
 /* ─── Brand palette (mirrors the Sidebar) ─── */
 const C = {
@@ -76,8 +78,7 @@ const SectionHeader = ({ num, label, icon: Icon, colorClass = "bg-blue-900/10 te
 
 /* ─── Main Component ─── */
 const DailyReport = () => {
-  const dispatch = useAppDispatch();
-  const app = useAppState();
+  const app = useReportSource(useAppState());
   const {
     tanks, brigades, pumps, pumpNozzles, deliveryNotes, products, expenses,
     shopSales, settings, brigadeChefs, pompistes, purchases, clients,
@@ -87,30 +88,20 @@ const DailyReport = () => {
 
   const reportRef = useRef<HTMLDivElement>(null);
   const ficheRef = useRef<HTMLDivElement>(null);
-  const [isGenerated, setIsGenerated] = useState(false);
-  const [isLoading, setIsLoading]     = useState(false);
-  const [startDate, setStartDate]     = useState(new Date().toISOString().split("T")[0]);
-  const [endDate, setEndDate]         = useState(new Date().toISOString().split("T")[0]);
+  // Le calcul suit la période GÉNÉRÉE : changer une date ne relance rien.
+  const period = useReportPeriod();
+  const isGenerated = !!period.applied;
+  const startDate: string = period.applied?.from ?? "";
+  const endDate: string = period.applied?.to ?? "";
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [isPdfLoading, setIsPdfLoading] = useState(false);
-
-  const handleGenerate = () => {
-    setIsLoading(true);
-    setTimeout(() => {
-      setIsGenerated(true);
-      setIsLoading(false);
-      dispatch({ type: "ADD_TOAST", payload: { type: "success", message: "Rapport généré avec succès" } });
-    }, 1400);
-  };
 
   /* ─── All computed report data ─── */
   const reportData = useMemo(() => {
     if (!isGenerated) return null;
 
-    const start = new Date(startDate);
-    const end   = new Date(endDate);
-    end.setHours(23, 59, 59);
-    const inRange = (d: string) => { const dt = new Date(d); return dt >= start && dt <= end; };
+    const end = new Date(periodEnd(endDate));
+    const inRange = (d: string) => within(d, startDate, endDate);
 
     // ── Le carburant vendu vient des BRIGADES ────────────────────────────────
     // Ce bloc lisait `fuel_sales`, une table que plus aucun écran n'alimente :
@@ -128,7 +119,10 @@ const DailyReport = () => {
     // that ends on 03-07 is excluded from the 02-07 → 02-07 fiche).
     const brigadeEndDay = (b: typeof brigades[number]) =>
       (b.endDatetime || b.endTimestamp || '').split('T')[0] || b.date;
+    // Avec une heure, c'est l'instant de fin qui compte, à la minute.
+    const byClock = startDate.includes('T');
     const selBrigades = brigades.filter(b => {
+      if (byClock) return inRange(b.endDatetime || b.endTimestamp || b.date);
       const d = brigadeEndDay(b);
       return d >= startDate && d <= endDate;
     });
@@ -501,7 +495,7 @@ const DailyReport = () => {
     setIsPdfLoading(true);
     const ok = await exportElementToPdf(
       ficheRef.current,
-      `Fiche_Journaliere_${startDate}_${endDate}.pdf`,
+      `Fiche_Journaliere_${boundFileLabel(startDate)}_${boundFileLabel(endDate)}.pdf`,
       { scale: 2, fit: 'single', margin: 5 }
     );
     setIsPdfLoading(false);
@@ -584,33 +578,7 @@ const DailyReport = () => {
       </div>
 
       {/* ══════ FILTER BAR ══════ */}
-      <motion.div
-        initial={{ opacity: 0, y: 12 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="bg-white rounded-3xl shadow-xl border border-slate-100 p-6 flex flex-wrap items-end gap-6"
-      >
-        {[
-          { label: "Date de début", val: startDate, set: setStartDate },
-          { label: "Date de fin",   val: endDate,   set: setEndDate   },
-        ].map(f => (
-          <div key={f.label} className="space-y-2 flex-1 min-w-[180px]">
-            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-1">{f.label}</label>
-            <div className="relative">
-              <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-300" />
-              <input type="date"
-                className="h-13 w-full bg-slate-50 border border-slate-100 rounded-2xl pl-11 pr-4 text-sm font-black text-blue-900 outline-none focus:ring-2 focus:ring-blue-900/10 transition-all"
-                value={f.val} onChange={e => f.set(e.target.value)} />
-            </div>
-          </div>
-        ))}
-        <button onClick={handleGenerate} disabled={isLoading}
-          className="h-13 px-10 rounded-2xl font-black text-xs uppercase tracking-[0.2em] text-white shadow-2xl hover:scale-[1.02] active:scale-95 transition-all flex items-center gap-3 disabled:opacity-50"
-          style={{ background: `linear-gradient(135deg, ${C.blue800}, ${C.blue600})`,
-                   boxShadow: `0 12px 35px ${C.blue600}40` }}>
-          {isLoading ? <Loader2 className="w-5 h-5 animate-spin" /> : <RefreshCcw className="w-4 h-4" />}
-          {isLoading ? "GÉNÉRATION…" : "GÉNÉRER LE RAPPORT"}
-        </button>
-      </motion.div>
+      <ReportPeriodBar period={period} />
 
       {/* ══════ SECTION NAV (when generated) ══════ */}
       <AnimatePresence>
@@ -636,32 +604,11 @@ const DailyReport = () => {
         )}
       </AnimatePresence>
 
-      {/* ══════ LOADING SKELETON ══════ */}
-      {isLoading && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-4 gap-4">
-            {[...Array(4)].map((_, i) => <Skeleton key={i} className="h-32 rounded-3xl" />)}
-          </div>
-          <Skeleton className="h-96 rounded-3xl" />
-          <Skeleton className="h-64 rounded-3xl" />
-        </div>
-      )}
-
       {/* ══════ EMPTY STATE ══════ */}
-      {!isGenerated && !isLoading && (
-        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-          className="h-[500px] flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-[3rem] group hover:border-blue-900/20 transition-all">
-          <div className="w-32 h-32 bg-slate-50 rounded-[3rem] flex items-center justify-center mb-8 shadow-inner">
-            <FileText className="w-14 h-14 text-slate-200" />
-          </div>
-          <p className="font-black text-[11px] uppercase tracking-[0.4em] text-slate-300 max-w-xs text-center leading-relaxed">
-            Sélectionnez une plage de dates et générez le rapport consolidé
-          </p>
-        </motion.div>
-      )}
+      {!isGenerated && <ReportPlaceholder />}
 
       {/* ══════ GENERATED REPORT ══════ */}
-      {isGenerated && reportData && !isLoading && (
+      {isGenerated && reportData && (
         <motion.div ref={reportRef} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
           id="daily-report-print-area"
           className="space-y-10 print-section">
@@ -680,7 +627,7 @@ const DailyReport = () => {
                 <div>
                   <h1 style={{ fontWeight: 900, fontSize: 20, color: '#001233', margin: 0 }}>{settings.name || 'Station'}</h1>
                   <p style={{ fontWeight: 900, fontSize: 10, color: '#001233', textTransform: 'uppercase', letterSpacing: 3, margin: '4px 0 0 0' }}>FICHE JOURNALIÈRE D'ACTIVITÉ</p>
-                  <p style={{ fontSize: 12, color: '#64748b', margin: '2px 0 0 0' }}>Période: {startDate} → {endDate}</p>
+                  <p style={{ fontSize: 12, color: '#64748b', margin: '2px 0 0 0' }}>Période: {boundLabel(startDate)} → {boundLabel(endDate)}</p>
                 </div>
               </div>
               <div style={{ textAlign: 'right', fontSize: 12, color: '#64748b' }}>
@@ -716,7 +663,7 @@ const DailyReport = () => {
                      style={{ background: C.gold }}>
                   Journal d'Activité
                 </div>
-                <p className="text-white font-black text-sm">Du {startDate} au {endDate}</p>
+                <p className="text-white font-black text-sm">Du {boundLabel(startDate)} au {boundLabel(endDate)}</p>
               </div>
             </div>
             {/* KPI Bar */}
@@ -1444,7 +1391,7 @@ const DailyReport = () => {
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <span style={{ display: 'inline-block', background: C.gold, color: C.blue900, fontWeight: 900, fontSize: 11, textTransform: 'uppercase', letterSpacing: 1, padding: '6px 14px', borderRadius: 6 }}>Fiche Journalière</span>
-                  <p style={{ margin: '7px 0 0 0', fontSize: 11, fontWeight: 700, color: 'rgba(255,255,255,0.9)' }}>Du {startDate} au {endDate}</p>
+                  <p style={{ margin: '7px 0 0 0', fontSize: 11, fontWeight: 700, color: 'rgba(255,255,255,0.9)' }}>Du {boundLabel(startDate)} au {boundLabel(endDate)}</p>
                 </div>
               </div>
               <div style={{ height: 4, width: '100%', background: `linear-gradient(90deg, ${C.gold}, transparent)`, margin: '0 0 14px 0' }} />
@@ -1608,7 +1555,7 @@ const DailyReport = () => {
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div style={{ padding: '11px 14px', background: '#ecfeff', borderRadius: 8, border: '1px solid #a5f3fc' }}>
-                    <p style={{ margin: 0, fontSize: 9.5, fontWeight: 900, textTransform: 'uppercase', letterSpacing: 0.5, color: '#0e7490' }}>💳 Caisse TPE (au {endDate})</p>
+                    <p style={{ margin: 0, fontSize: 9.5, fontWeight: 900, textTransform: 'uppercase', letterSpacing: 0.5, color: '#0e7490' }}>💳 Caisse TPE (au {boundLabel(endDate)})</p>
                     <p style={{ margin: '3px 0 0 0', fontSize: 19, fontWeight: 900, color: '#0e7490' }}>{da(f.tpeCaisseToEnd)} DA</p>
                   </div>
                   <div style={{ padding: '11px 14px', background: '#faf5ff', borderRadius: 8, border: '1px solid #e9d5ff' }}>
